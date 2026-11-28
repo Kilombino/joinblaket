@@ -887,6 +887,23 @@ class TestNotifier:
         assert "2/3" in body
 
     @pytest.mark.asyncio
+    async def test_notify_directories_counts_and_toggle(self) -> None:
+        """JoinBlaket: the directory count after startup, gated like the startup message."""
+        notifier = Notifier(NotificationConfig(enabled=True, urls=["test://"]))
+        notifier._send = AsyncMock(return_value=True)
+
+        await notifier.notify_directories(2, 3)
+
+        call_args = notifier._send.call_args
+        body = call_args[1].get("body") or call_args[0][1]
+        assert "2/3" in body
+
+        quiet = Notifier(NotificationConfig(enabled=True, urls=["test://"], notify_startup=False))
+        quiet._send = AsyncMock(return_value=True)
+        assert await quiet.notify_directories(3, 3) is False
+        quiet._send.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_notify_startup_disabled(self) -> None:
         """Test that startup notification respects toggle."""
         config = NotificationConfig(enabled=True, urls=["test://"], notify_startup=False)

@@ -1386,6 +1386,17 @@ class Notifier:
             nick=nick,
         )
 
+    async def notify_directories(self, connected: int, total: int) -> bool:
+        """JoinBlaket: after a component's first directory connections, how many
+        of the configured directories it reached (the startup message is sent
+        before connecting, so it cannot say)."""
+        if not self.config.notify_startup:
+            return False
+        priority = NotificationPriority.INFO if connected == total else NotificationPriority.WARNING
+        return await self.notify(
+            "Directories", f"Connected: {connected}/{total}", priority=priority
+        )
+
     async def notify(
         self,
         title: str,

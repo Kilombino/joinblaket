@@ -18,6 +18,7 @@ from jmcore.directory_client import DirectoryClientFeatureError
 from jmcore.mempool_api import MempoolAPI, TxOut
 from jmcore.models import FidelityBond, Offer, OrderBook
 from jmcore.nick_auth import NickAuthMode
+from jmcore.notifications import get_notifier
 from jmcore.protocol import JM_VERSION, merge_positive_features, validate_feature_names
 from loguru import logger
 
@@ -829,6 +830,12 @@ class OrderbookAggregator:
                 retry_task = asyncio.create_task(self._retry_failed_connection(onion_address, port))
                 self._retry_tasks.append(retry_task)
                 logger.bind(sensitive=True).info(f"Scheduled retry task for {node_id}")
+
+        # JoinBlaket: say on Telegram how many directories the first round reached
+        try:
+            await get_notifier().notify_directories(len(self.clients), len(self.directory_nodes))
+        except Exception:
+            logger.debug("Directory count notification failed")
 
         # Start early feature discovery task - runs once after initial connections settle
         early_feature_task = asyncio.create_task(self._early_feature_discovery())

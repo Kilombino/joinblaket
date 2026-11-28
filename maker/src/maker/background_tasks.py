@@ -382,6 +382,15 @@ class BackgroundTasksMixin:
             max_delay=30.0,
             backoff=1.5,
         )
+        # JoinBlaket: say on Telegram how many directories the maker reached at start
+        try:
+            from jmcore.notifications import get_notifier
+
+            await get_notifier().notify_directories(
+                len(self.directory_clients), len(self.config.directory_servers)
+            )
+        except Exception:
+            logger.debug("Directory count notification failed")
 
     async def _periodic_directory_reconnect(self: MakerBotProtocol) -> None:
         """
