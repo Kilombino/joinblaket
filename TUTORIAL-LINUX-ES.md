@@ -16,14 +16,14 @@ Bitcoin BLAKE2b (BTC).
 **Opción A: descargarla.**
 
 ```sh
-docker pull ghcr.io/kilombino/jam-xbt:0.43.0-xbt9
-docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/kilombino/jam-xbt:0.43.0-xbt9
+docker pull ghcr.io/kilombino/jam-xbt:0.43.0-xbt10
+docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/kilombino/jam-xbt:0.43.0-xbt10
 ```
 
 La segunda línea muestra un `sha256:…`. Tiene que ser **igual** a este:
 
 ```
-sha256:33c8cc2a11a59573aa80e4448c570da66b4345cfc63359f59165e362654fc58f
+sha256:(pendiente)
 ```
 
 Si no coincide, no sigas.
@@ -31,10 +31,10 @@ Si no coincide, no sigas.
 **Opción B: compilarla tú.** Necesitas `git`.
 
 ```sh
-git clone -b v0.43.0-xbt9 https://github.com/Kilombino/joinblaket.git
-git clone -b v2.0.0-beta.4-xbt8 https://github.com/Kilombino/jam.git jam-xbt
+git clone -b v0.43.0-xbt10 https://github.com/Kilombino/joinblaket.git
+git clone -b v2.0.0-beta.4-xbt9 https://github.com/Kilombino/jam.git jam-xbt
 cd joinblaket
-JAM_REF=v2.0.0-beta.4-xbt8 xbt-docker/build.sh ../jam-xbt
+JAM_REF=v2.0.0-beta.4-xbt9 xbt-docker/build.sh ../jam-xbt
 ```
 
 Con los mismos commits sale la misma imagen, bit a bit (ver `XBT.md`,
@@ -70,7 +70,7 @@ docker run -d --name jam-xbt --restart always \
   -e BITCOIN_RPC_URL=http://host.docker.internal:8332 \
   -e BITCOIN_RPC_USER=TU_USUARIO \
   -e BITCOIN_RPC_PASS=TU_CONTRASEÑA \
-  ghcr.io/kilombino/jam-xbt:0.43.0-xbt9
+  ghcr.io/kilombino/jam-xbt:0.43.0-xbt10
 ```
 
 **No uses `--network host`**: así solo sale de la caja la página de Jam, y

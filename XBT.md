@@ -137,6 +137,21 @@ set it, all with a bot token from @BotFather and the chat id:
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
 
+### The largest CoinJoin the makers can fill (0.43.0-xbt10)
+
+In a CoinJoin every maker adds an output the same size as the taker's, so each chosen
+maker has to cover the whole amount alone: liquidity does not add up across makers.
+Jam (v2.0.0-beta.4-xbt9) says so. No backend change.
+
+* Orderbook: next to total liquidity, "Max CoinJoin now: 1 maker X · 2 makers Y ·
+  3 makers Z", the largest amount that many different makers can all take (respecting
+  each offer's minimum size). Only makers with a fidelity bond count, since takers run
+  with `bondless_makers_allowance = 0`; "—" when there are fewer bonded makers.
+* Send (collaborative): warns before a CoinJoin bigger than the chosen number of makers
+  can cover, says what fits now and suggests how to split it into several CoinJoins or
+  use the scheduler; also warns when there are fewer bonded makers than collaborators.
+  Warning only (the orderbook may be a little stale); no orderbook, no warning.
+
 ### A second fidelity bond next to the first (0.43.0-xbt8)
 
 Jam (v2.0.0-beta.4-xbt8) shows "Create Fidelity Bond" in Earn also when the wallet
@@ -283,7 +298,7 @@ Fail closed: if the filter is down, Jam shows the node as unreachable.
 
 ## Reproducible image
 
-`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.43.0-xbt9` from
+`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.43.0-xbt10` from
 `git archive` of this repository and of the Jam fork (committed files only),
 with every input pinned (base image digest, Debian snapshot, Node.js sha256,
 `pip --require-hashes`, `npm ci` integrity), `SOURCE_DATE_EPOCH` = the time
@@ -299,7 +314,7 @@ OCI=/tmp/b.tar NO_CACHE=1 xbt-docker/build.sh ../jam-xbt
 # both architectures at once (needs QEMU/binfmt for arm64), as published:
 PLATFORM=linux/amd64,linux/arm64 OCI=/tmp/multi.tar xbt-docker/build.sh ../jam-xbt
 # compare with the registry (the digest of the tag's index):
-docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.43.0-xbt9
+docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.43.0-xbt10
 ```
 
 Without `OCI` the image is loaded into Docker and `build.sh` prints its id
@@ -320,11 +335,11 @@ git clone https://github.com/joinmarket-ng/joinmarket-ng.git && cd joinmarket-ng
 git -c advice.detachedHead=false checkout 0.43.0
 git rev-parse HEAD   # must print 0f1e08eafb6b5817b7faba808362a181dbfc52a2
 # (optionally verify the upstream release signatures as in install.sh)
-git diff 0.43.0..v0.43.0-xbt9 # in this repository: the complete XBT patch
-git log --oneline 0.43.0..v0.43.0-xbt9
+git diff 0.43.0..v0.43.0-xbt10 # in this repository: the complete XBT patch
+git log --oneline 0.43.0..v0.43.0-xbt10
 ```
 
-The patch only touches the files listed by `git diff --stat 0.43.0..v0.43.0-xbt9`;
+The patch only touches the files listed by `git diff --stat 0.43.0..v0.43.0-xbt10`;
 everything else is upstream byte for byte.
 
 ### How this was tested
