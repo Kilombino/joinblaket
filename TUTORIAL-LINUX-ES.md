@@ -23,7 +23,7 @@ docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/kilombino/jam-x
 La segunda línea muestra un `sha256:…`. Tiene que ser **igual** a este:
 
 ```
-sha256:(pendiente)
+sha256:c5cf2407e2c61fad7b3dfb68a234a2d400c99140698f27efb7551307b5e89d0b
 ```
 
 Si no coincide, no sigas.
