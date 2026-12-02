@@ -19,7 +19,7 @@ from collections.abc import Callable
 from enum import StrEnum
 from typing import Any
 
-from jmcore.bitcoin import address_to_scriptpubkey, parse_transaction
+from jmcore.bitcoin import ParsedTransaction, address_to_scriptpubkey, parse_transaction
 from jmcore.encryption import CryptoSession
 from jmcore.fee_policy import (
     estimate_p2wpkh_vsize,
@@ -47,6 +47,15 @@ from maker.tx_verification import find_output_index, verify_unsigned_transaction
 
 MINER_FEE_PREVOUT_LOOKUP_TIMEOUT_SEC = 10.0
 MINER_FEE_PREVOUT_LOOKUP_BATCH_SIZE = 10
+# Leave time for the rest of the auth exchange rather than exhausting backend
+# retry windows on every candidate in a stale discovery cache.
+OWN_INPUT_VERIFICATION_TIMEOUT_SEC = 30.0
+# Bitcoin interprets nLockTime values at or above this threshold as timestamps.
+LOCKTIME_THRESHOLD = 500_000_000
+# Allow modest tip differences between otherwise synced makers and takers.
+MAX_LOCKTIME_BLOCKS_AHEAD = 6
+BIP68_DISABLE_FLAG = 1 << 31
+BIP68_DELAY_MASK = 0xFFFF
 
 
 class CoinJoinState(StrEnum):
@@ -643,6 +652,12 @@ class CoinJoinSession:
                 self.state = CoinJoinState.FAILED
                 return False, {"error": f"Transaction verification failed: {error}"}
 
+            tx = parse_transaction(tx_hex)
+            locktime_error = await self._locktime_error(tx)
+            if locktime_error is not None:
+                self.state = CoinJoinState.FAILED
+                return False, {"error": locktime_error}
+
             if (
                 self.backend.can_lookup_arbitrary_utxos()
                 and self.minimum_fee_rate_sat_vb is not None
@@ -675,7 +690,7 @@ class CoinJoinSession:
                 return False, {"error": "Maker input lock ownership was lost before signing"}
 
             self.wallet.validate_generated_outputs(
-                parse_transaction(tx_hex),
+                tx,
                 [
                     address_to_scriptpubkey(self.cj_address),
                     address_to_scriptpubkey(self.change_address),
@@ -740,6 +755,23 @@ class CoinJoinSession:
             if self.state != CoinJoinState.SIG_SENT:
                 self.state = CoinJoinState.FAILED
             return False, {"error": str(e)}
+
+    async def _locktime_error(self, tx: ParsedTransaction) -> str | None:
+        # Any input can impose a relative delay on the entire transaction.
+        if tx.version >= 2 and any(
+            not (tx_input.sequence & BIP68_DISABLE_FLAG) and tx_input.sequence & BIP68_DELAY_MASK
+            for tx_input in tx.inputs
+        ):
+            return "Transaction input has a BIP68 relative locktime"
+
+        locktime = tx.locktime
+        if locktime == 0:
+            return None
+        if locktime < LOCKTIME_THRESHOLD:
+            tip = await self.backend.get_block_height()
+            if locktime <= tip + MAX_LOCKTIME_BLOCKS_AHEAD:
+                return None
+        return f"Transaction locktime {locktime} is not a current block height"
 
     async def _verify_minimum_miner_fee(
         self, tx_hex: str, active_check: Callable[[], bool] | None
@@ -902,53 +934,83 @@ class CoinJoinSession:
             # Selection can still lose a race to another process after the
             # balance snapshot; atomic reservation closes that race and lets us
             # try another independent mixdepth instead of double-signing an input.
+            verification_deadline = min(
+                self.deadline, time.monotonic() + OWN_INPUT_VERIFICATION_TIMEOUT_SEC
+            )
             for candidate_mixdepth in mixdepth_attempt_order(
                 eligible_mixdepths,
                 self.wallet.mixdepth_count,
                 self.mixdepth_selection_policy,
             ):
-                try:
-                    candidate = self.wallet.select_utxos_with_merge(
-                        candidate_mixdepth,
-                        required_amount,
-                        self.min_confirmations,
-                        merge_algorithm=self.merge_algorithm,
-                        restrict_md0=self.restrict_md0,
-                        md0_mergeable_outpoints=md0_mergeable_outpoints,
-                        exclude=exclude,
-                    )
-                except ValueError as e:
-                    logger.bind(sensitive=True).debug(
-                        f"Mixdepth {candidate_mixdepth} became unavailable during selection: {e}"
-                    )
-                    continue
+                while True:
+                    try:
+                        candidate = self.wallet.select_utxos_with_merge(
+                            candidate_mixdepth,
+                            required_amount,
+                            self.min_confirmations,
+                            merge_algorithm=self.merge_algorithm,
+                            restrict_md0=self.restrict_md0,
+                            md0_mergeable_outpoints=md0_mergeable_outpoints,
+                            exclude=exclude,
+                        )
+                    except ValueError as e:
+                        logger.bind(sensitive=True).debug(
+                            "Mixdepth {} became unavailable during selection: {}",
+                            candidate_mixdepth,
+                            e,
+                        )
+                        break
 
-                candidate_dict = {(utxo.txid, utxo.vout): utxo for utxo in candidate}
-                if not candidate_dict:
-                    continue
+                    candidate_dict = {(utxo.txid, utxo.vout): utxo for utxo in candidate}
+                    if not candidate_dict:
+                        break
 
-                if active_check is not None and not active_check():
-                    return {}, "", "", -1
-                remaining_session = self.deadline - time.monotonic()
-                if remaining_session <= 0:
-                    return {}, "", "", -1
-                if not self.wallet.reserve_coinjoin_inputs(
-                    set(candidate_dict),
-                    ttl=min(float(self.pre_sign_timeout_sec), remaining_session),
-                    owner=self.input_lock_owner,
-                ):
-                    logger.warning(
-                        f"Inputs from mixdepth {candidate_mixdepth} were locked by a "
-                        "concurrent session; trying another mixdepth"
-                    )
-                    exclude |= self.wallet.get_locked_input_outpoints()
-                    continue
+                    if active_check is not None and not active_check():
+                        return {}, "", "", -1
+                    remaining_session = self.deadline - time.monotonic()
+                    if remaining_session <= 0:
+                        return {}, "", "", -1
+                    if not self.wallet.reserve_coinjoin_inputs(
+                        set(candidate_dict),
+                        ttl=min(float(self.pre_sign_timeout_sec), remaining_session),
+                        owner=self.input_lock_owner,
+                    ):
+                        logger.warning(
+                            f"Inputs from mixdepth {candidate_mixdepth} were locked by a "
+                            "concurrent session; trying another mixdepth"
+                        )
+                        exclude |= self.wallet.get_locked_input_outpoints()
+                        break
 
-                reserved_outpoints = set(candidate_dict)
-                selected = candidate
-                utxos_dict = candidate_dict
-                max_mixdepth = candidate_mixdepth
-                break
+                    reserved_outpoints = set(candidate_dict)
+                    if self.backend.requires_neutrino_metadata() is True:
+                        async with asyncio.timeout(
+                            max(0.0, verification_deadline - time.monotonic())
+                        ):
+                            rejected = await self.wallet.verify_coinjoin_inputs(
+                                candidate, self.min_confirmations
+                            )
+                        if time.monotonic() >= verification_deadline:
+                            raise TimeoutError("Own input verification deadline exceeded")
+                        if rejected:
+                            self.wallet.release_coinjoin_inputs(
+                                reserved_outpoints, owner=self.input_lock_owner
+                            )
+                            reserved_outpoints = set()
+                            exclude |= rejected
+                            continue
+                        if active_check is not None and not active_check():
+                            self.wallet.release_coinjoin_inputs(
+                                reserved_outpoints, owner=self.input_lock_owner
+                            )
+                            return {}, "", "", -1
+
+                    selected = candidate
+                    utxos_dict = candidate_dict
+                    max_mixdepth = candidate_mixdepth
+                    break
+                if max_mixdepth >= 0:
+                    break
 
             if max_mixdepth < 0:
                 logger.error("No mixdepth remained selectable after input reservations")
@@ -975,8 +1037,15 @@ class CoinJoinSession:
 
             return utxos_dict, cj_address, change_address, max_mixdepth
 
+        except asyncio.CancelledError:
+            if reserved_outpoints:
+                self.wallet.release_coinjoin_inputs(reserved_outpoints, owner=self.input_lock_owner)
+            raise
         except Exception as e:
-            logger.error("Failed to select UTXOs")
+            if isinstance(e, TimeoutError):
+                logger.warning("Wallet input verification timed out; declining CoinJoin")
+            else:
+                logger.error("Failed to select UTXOs")
             logger.bind(sensitive=True).error(f"Failed to select UTXOs: {e}")
             if reserved_outpoints:
                 self.wallet.release_coinjoin_inputs(reserved_outpoints, owner=self.input_lock_owner)

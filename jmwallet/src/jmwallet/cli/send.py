@@ -16,10 +16,12 @@ from jmcore.cli_common import (
     resolve_backend_settings,
     resolve_mnemonic,
     setup_cli,
+    suspend_stderr_logging,
 )
 from loguru import logger
 
 from jmwallet.cli import app
+from jmwallet.utxo_tui import enrich_utxo_labels
 from jmwallet.wallet.spend import (
     DEFAULT_MAX_FEE_RATE_SAT_VB as MAX_MANUAL_FEE_RATE_SAT_VB,
 )
@@ -132,17 +134,23 @@ async def _select_input_utxos(
 
         # Populate only unlabeled non-bond UTXOs from wallet internals. BIP-329
         # user labels and fidelity-bond labels must remain visible in the selector.
-        for utxo in utxos:
-            if utxo.label is None and not utxo.is_fidelity_bond:
-                utxo.label = wallet.get_utxo_label_from_wallet(utxo.address)
+        enrich_utxo_labels(wallet.get_utxo_label_from_wallet, utxos)
 
         try:
-            selected_utxos = select_utxos_interactive(
-                utxos,
-                amount,
-                allowed_mixdepth=mixdepth,
-                excluded_outpoints=locked_outpoints,
-            )
+            # Curses owns the terminal while the selector TUI runs: log output
+            # is suspended (same guard as the freeze manager's TUI); errors
+            # are shown in the selector's own footer note row.
+            with suspend_stderr_logging():
+                selected_utxos = select_utxos_interactive(
+                    utxos,
+                    amount,
+                    allowed_mixdepth=mixdepth,
+                    excluded_outpoints=locked_outpoints,
+                    wallet_name=(
+                        wallet.mnemonic_file.name if wallet.mnemonic_file else "(no file)"
+                    ),
+                    wallet_fingerprint=wallet.wallet_fingerprint,
+                )
         except RuntimeError as e:
             logger.error("Cannot use interactive UTXO selection")
             logger.bind(sensitive=True).error(f"Cannot use interactive UTXO selection: {e}")

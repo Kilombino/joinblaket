@@ -331,6 +331,16 @@ print(str(get_settings().wallet.bip39_passphrase_enabled).lower())
 PY
 }
 
+# Helper: effective wallet.mixdepth_count, resolved like jm-wallet resolves it
+# (environment overrides, then config.toml, then the default). Read on each
+# use so config edits made while the TUI runs apply. Empty if unavailable.
+get_wallet_mixdepth_count() {
+    JOINMARKET_CONFIG_FILE="$CONFIG_FILE" "$TUI_PYTHON" - <<'PY' 2>/dev/null
+from jmcore.settings import get_settings
+print(get_settings().wallet.mixdepth_count)
+PY
+}
+
 # Helper: return 0 when the BIP39 identity menu entries (IDREG/IDSEL) should be
 # shown. They are BIP39-only: visible when the wallet_with_passphrase flag is
 # enabled, or when the active wallet already has registered passphrase identities
@@ -1697,6 +1707,249 @@ offer_maker_passphrase_storage() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# Receive flow: prompt for mixdepth and an optional label, derive a fresh
+# deposit address, and show it in a dialog. Used by the main-menu R entry
+# and the Address Handling submenu (ADDR / NEW).
+#
+# The prompts come before ensure_active_wallet, which may persist an
+# auto-selected wallet, so cancelling a prompt leaves the config untouched.
+# ---------------------------------------------------------------------------
+receive_address_flow() {
+    local RECV_MIXDEPTH=""
+    local RECV_LABEL=""
+    # Unknown count (settings unreadable): skip the upper bound here and let
+    # jm-wallet, which validates against the wallet, reject it instead.
+    local MIXDEPTH_COUNT
+    MIXDEPTH_COUNT=$(get_wallet_mixdepth_count)
+    [[ "$MIXDEPTH_COUNT" =~ ^[1-9][0-9]*$ ]] || MIXDEPTH_COUNT=""
+
+    # 1. Target mixdepth for the deposit address (empty = 0)
+    while true; do
+      RECV_MIXDEPTH=$(prompt_param "Receive Mixdepth" \
+        "Mixdepth (account) to derive the deposit address from.\nLeave empty for mixdepth 0.") || return 1
+      if [ -z "$RECV_MIXDEPTH" ]; then
+        RECV_MIXDEPTH=0
+        break
+      fi
+      if ! [[ "$RECV_MIXDEPTH" =~ ^[0-9]+$ ]]; then
+        whiptail --title " Error " --msgbox "Mixdepth must be a non-negative integer." 8 50
+        continue
+      fi
+      RECV_MIXDEPTH=$(to_int "$RECV_MIXDEPTH" 0)
+      # The length check keeps huge inputs out of shell arithmetic.
+      if [ -n "$MIXDEPTH_COUNT" ] && { [ "${#RECV_MIXDEPTH}" -gt "${#MIXDEPTH_COUNT}" ] \
+          || [ "$RECV_MIXDEPTH" -ge "$MIXDEPTH_COUNT" ]; }; then
+        whiptail --title " Error " --msgbox "Mixdepth must be 0-$((MIXDEPTH_COUNT - 1))." 8 60
+        continue
+      fi
+      break
+    done
+
+    # 2. Optional label (empty = no label)
+    RECV_LABEL=$(prompt_param "Address Label (optional)" \
+      "Optional label to reserve the address under.\nLeave empty for no label.") || return 1
+
+    if ! ensure_active_wallet; then
+        return 1
+    fi
+
+    # Build the command as an array so labels with spaces stay intact.
+    local -a ADDR_ARGS=(address new "$RECV_MIXDEPTH")
+    if [ -n "$RECV_LABEL" ]; then
+        ADDR_ARGS+=("--label" "$RECV_LABEL")
+    fi
+
+    # 3. Generate the address; capture stdout via command substitution
+    #    (whiptail password prompts draw on stderr, so they still show).
+    clear
+    echo "Please wait..."
+    local NEW_ADDR
+    NEW_ADDR=$(ensure_wallet_password "$CURRENT_WALLET" \
+        && ensure_wallet_unlocked_global \
+        && jm-wallet "${ADDR_ARGS[@]}")
+    local RECV_EXIT=$?
+    # Guard against stray stdout lines: only the address itself is shown.
+    NEW_ADDR="${NEW_ADDR%%$'\n'*}"
+
+    if [ $RECV_EXIT -eq 0 ] && [ -n "$NEW_ADDR" ]; then
+        local BOX_TEXT="Fresh deposit address (mixdepth ${RECV_MIXDEPTH}):
+
+${NEW_ADDR}
+
+"
+        local BOX_H=11
+        if [ -n "$RECV_LABEL" ]; then
+            BOX_TEXT+="Reserved under label \"${RECV_LABEL}\".
+
+"
+            BOX_H=13
+        fi
+        BOX_TEXT+="Only send bitcoin that should end up in this wallet."
+        whiptail --title " Receive Address " --msgbox "${BOX_TEXT}" "${BOX_H}" 70
+    else
+        echo ""
+        echo "Could not generate a deposit address."
+        echo "See the output above for details."
+        pause
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Load the reserved addresses (jm-wallet address list) into the caller's
+# arrays: $1 = whiptail menu items (tag = address, item = mixdepth and
+# quoted label), $2 = associative address -> label map. Entries are the
+# lines indented by two spaces: '  md0  bc1q...  "label"'. When nothing
+# parses, a dialog explains why (empty list, or the raw output when it is
+# not the known empty marker) and the function returns 1. Returns 2 if the
+# list command failed (reported on the terminal).
+# ---------------------------------------------------------------------------
+load_reserved_addresses() {
+    local -n items_ref="$1"
+    local -n labels_ref="$2"
+    clear
+    echo "Please wait..."
+    local list_out
+    list_out=$(ensure_wallet_password "$CURRENT_WALLET" \
+        && ensure_wallet_unlocked_global \
+        && jm-wallet address list)
+    if [ $? -ne 0 ]; then
+        echo ""
+        echo "Could not list reserved addresses."
+        echo "See the output above for details."
+        pause
+        return 2
+    fi
+
+    local entry md addr rest label
+    while IFS= read -r entry; do
+        [[ "$entry" == "  "* ]] || continue
+        read -r md addr rest <<< "$entry"
+        [ -n "$addr" ] || continue
+        # The label is everything between the first and the last quote, so
+        # labels that contain quotes stay intact.
+        label=""
+        [[ "$rest" =~ ^\"(.*)\"$ ]] && label="${BASH_REMATCH[1]}"
+        if [ -n "$label" ]; then
+            items_ref+=("$addr" "${md}  \"${label}\"")
+        else
+            items_ref+=("$addr" "$md")
+        fi
+        labels_ref[$addr]="$label"
+    done <<< "$list_out"
+
+    [ "${#items_ref[@]}" -gt 0 ] && return 0
+    if [ -n "$list_out" ] && [ "$list_out" != "No reserved addresses." ]; then
+        # Not the known empty marker, yet nothing parsed as an entry: show
+        # the raw output instead of claiming the list is empty.
+        whiptail --title " Reserved Addresses " \
+            --msgbox "Could not parse the address list. Raw output:
+
+${list_out}" 20 78
+    else
+        whiptail --title " Reserved Addresses " --msgbox "No reserved addresses." 8 50
+    fi
+    return 1
+}
+
+# Visible rows for a reserved-address menu: whiptail menus scroll when the
+# list height is below the entry count, so cap it to keep the box inside an
+# 80x24 terminal.
+reserved_menu_rows() {
+    local count=$(( $1 / 2 ))
+    [ "$count" -gt 12 ] && count=12
+    echo "$count"
+}
+
+# ---------------------------------------------------------------------------
+# Show the wallet's reserved deposit addresses (jm-wallet address list) in a
+# scrollable menu; a fixed-size message box would cut off long lists.
+# ---------------------------------------------------------------------------
+list_reserved_addresses() {
+    if ! ensure_active_wallet; then
+        return 1
+    fi
+
+    local -a MENU_ITEMS=()
+    local -A ADDR_LABELS=()
+    load_reserved_addresses MENU_ITEMS ADDR_LABELS || return 0
+
+    local rows
+    rows=$(reserved_menu_rows "${#MENU_ITEMS[@]}")
+    whiptail --title " Reserved Addresses " --nocancel --ok-button "Close" \
+        --menu "Reserved addresses: $(( ${#MENU_ITEMS[@]} / 2 )) (scroll with the arrow keys)" \
+        $(( rows + 11 )) 78 "$rows" \
+        "${MENU_ITEMS[@]}" 2>/dev/null || true
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Release a reserved deposit address (jm-wallet address release): pick from
+# the reserved list, confirm, then release. A released address can be issued
+# again unless it already has on-chain history. The release is conditional
+# on the label shown, so a reservation released or relabeled elsewhere while
+# the dialogs were open is left alone and reported as a failure.
+# ---------------------------------------------------------------------------
+release_reserved_address() {
+    if ! ensure_active_wallet; then
+        return 1
+    fi
+
+    local -a MENU_ITEMS=()
+    local -A ADDR_LABELS=()
+    load_reserved_addresses MENU_ITEMS ADDR_LABELS
+    case $? in
+        0) ;;
+        1) return 0 ;;
+        *) return 1 ;;
+    esac
+
+    local rows
+    rows=$(reserved_menu_rows "${#MENU_ITEMS[@]}")
+    local selected
+    selected=$(whiptail --title " Release Reserved Address " \
+        --menu "Select the address to release:" \
+        $(( rows + 11 )) 78 "$rows" \
+        "${MENU_ITEMS[@]}" 3>&1 1>&2 2>&3) || return 0
+
+    local SEL_LABEL="${ADDR_LABELS[$selected]-}"
+    local ADDR_TEXT="${selected}
+
+"
+    local BOX_H=12
+    if [ -n "$SEL_LABEL" ]; then
+        ADDR_TEXT+="Label: ${SEL_LABEL}
+
+"
+        BOX_H=14
+    fi
+    local REISSUE_NOTE="The address can be issued again unless it already has on-chain history."
+    whiptail --title " Confirm Release " --yesno "Release reservation for:
+
+${ADDR_TEXT}${REISSUE_NOTE}" "${BOX_H}" 70 --defaultno || return 0
+
+    clear
+    echo "Please wait..."
+    (ensure_wallet_password "$CURRENT_WALLET" \
+        && ensure_wallet_unlocked_global \
+        && jm-wallet address release "$selected" --expect-label "$SEL_LABEL") >/dev/null
+    local REL_EXIT=$?
+
+    if [ $REL_EXIT -eq 0 ]; then
+        whiptail --title " Address Released " --msgbox "Reservation removed for:
+
+${ADDR_TEXT}${REISSUE_NOTE}" "${BOX_H}" 70
+    else
+        echo ""
+        echo "Could not release the address."
+        echo "If it was released or relabeled elsewhere, nothing was changed."
+        echo "See the output above for details."
+        pause
+    fi
+    return 0
+}
+
 # =============================================================================
 # Main Loop
 # =============================================================================
@@ -1717,18 +1970,19 @@ while true; do
   # Build the main menu once; RaspiBlitz adds its own exit entry.
   MAIN_MENU_ITEMS=(
       "S" "Send Bitcoin"
+      "R" "Receive Bitcoin"
       "W" "Wallet Management"
       "M" "Maker Bot Control"
       "C" "Config Center"
       "U" "Update JoinMarket-NG"
       "I" "Info / Documentation"
   )
-  MAIN_MENU_HEIGHT=18
-  MAIN_MENU_LIST_HEIGHT=7
+  MAIN_MENU_HEIGHT=21
+  MAIN_MENU_LIST_HEIGHT=8
   if [ "${RASPIBLITZ}" -eq 1 ]; then
       MAIN_MENU_ITEMS+=("B" "Exit to RaspiBlitz Menu")
-      MAIN_MENU_HEIGHT=21
-      MAIN_MENU_LIST_HEIGHT=8
+      MAIN_MENU_HEIGHT=24
+      MAIN_MENU_LIST_HEIGHT=9
   fi
   MAIN_MENU_ITEMS+=("X" "Exit to JoinMarket-NG CLI Shell")
 
@@ -2004,6 +2258,13 @@ No:  automatic coin selection from one mixdepth." 12 64
       ;;
 
     # ------------------------------------------------------------------
+    # RECEIVE BITCOIN (fresh deposit address via jm-wallet address new)
+    # ------------------------------------------------------------------
+    R)
+      receive_address_flow
+      ;;
+
+    # ------------------------------------------------------------------
     # WALLET MANAGEMENT
     # ------------------------------------------------------------------
     W)
@@ -2026,6 +2287,7 @@ No:  automatic coin selection from one mixdepth." 12 64
         fi
         WMENU_ITEMS+=(
           "FREEZE"   "UTXO Freeze Manager"
+          "ADDR"     "Address Handling"
           "NEW"      "Create New Wallet (12 or 24-word seed)"
           "IMP"      "Import Existing Wallet (from seed)"
           "SEL"      "Select Active Wallet"
@@ -2502,6 +2764,33 @@ for item in json.load(sys.stdin):
                   read -r _
               )
               clear
+              ;;
+
+          # --------------------------------------------------------------
+          # ADDR - Address Handling (new/list/release deposit addresses)
+          # --------------------------------------------------------------
+          ADDR)
+              while true; do
+                  # Refresh wallet info at the START of each ADDR submenu iteration
+                  check_stale_wallet
+                  ACHOICE=$(whiptail --title " Address Handling " \
+                    --menu "\n$(menu_header)\n\nWallet: $(basename "$CURRENT_WALLET")" \
+                    19 78 4 \
+                    "NEW"     "New Deposit Address" \
+                    "LIST"    "List Reserved Addresses" \
+                    "RELEASE" "Release Reserved Address" \
+                    "BACK"    "Back to Wallet Management" 3>&1 1>&2 2>&3)
+
+                  # Handle ESC/Cancel - exit Address Handling submenu
+                  [ $? -ne 0 ] && break
+
+                  case $ACHOICE in
+                      NEW)      receive_address_flow ;;
+                      LIST)     list_reserved_addresses ;;
+                      RELEASE)  release_reserved_address ;;
+                      BACK)     break ;;
+                  esac
+              done
               ;;
 
           # --------------------------------------------------------------

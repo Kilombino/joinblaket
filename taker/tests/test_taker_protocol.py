@@ -17,6 +17,8 @@ import json
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -2704,6 +2706,8 @@ class TestPhaseAuthMakerAuthentication:
         utxo_list_override: str | None = None,
         cj_addr: str = "bcrt1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpvxat9t",
         change_addr: str = "bcrt1qqgpqyqszqgpqyqszqgpqyqszqgpqyqszazmwwa",
+        wallet_addresses: dict[str, tuple[int, int, int]] | None = None,
+        wallet_utxos: dict[int, list[Any]] | None = None,
     ):
         from bitcointx.core.key import CKey
         from jmcore.bitcoin import pubkey_to_p2wpkh_script
@@ -2759,6 +2763,7 @@ class TestPhaseAuthMakerAuthentication:
             offer=offer,
             pubkey=maker_nacl_pk_hex,
             supports_neutrino_compat=is_neutrino_unavailable,
+            pubkey_extended=True,
         )
         object.__setattr__(session, "crypto", taker_crypto)
 
@@ -2767,6 +2772,8 @@ class TestPhaseAuthMakerAuthentication:
             taker._session = CoinJoinSession()
             taker._session.attach(taker)
             taker.wallet = MagicMock()
+            taker.wallet.address_cache = wallet_addresses or {}
+            taker.wallet.utxo_cache = wallet_utxos or {}
             taker.backend = AsyncMock()
             taker.backend.requires_neutrino_metadata = MagicMock(
                 return_value=is_neutrino_unavailable
@@ -2897,6 +2904,25 @@ class TestPhaseAuthMakerAuthentication:
         assert nick not in session_state.maker_sessions
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("wallet_addresses", "wallet_utxos"),
+        [
+            ({"bcrt1qtest": (1, 0, 0)}, None),
+            (None, {1: [SimpleNamespace(txid="B" * 64, vout=0)]}),
+        ],
+    )
+    async def test_rejects_maker_declaring_our_wallet_input(self, wallet_addresses, wallet_utxos):
+        result, session_state, nick = await self._drive_phase_auth(
+            auth_owns_utxo=True,
+            valid_btc_sig=True,
+            wallet_addresses=wallet_addresses,
+            wallet_utxos=wallet_utxos,
+        )
+        assert result.success is False
+        assert nick not in session_state.maker_sessions
+        assert result.failed_makers == [nick]
+
+    @pytest.mark.asyncio
     async def test_accepts_authenticated_maker_with_uppercase_scriptpubkey(self):
         """The auth binding must be case-insensitive.
 
@@ -2938,6 +2964,25 @@ class TestPhaseAuthMakerAuthentication:
             auth_owns_utxo=True,
             valid_btc_sig=True,
             cj_addr=cj_addr,
+            change_addr=change_addr,
+        )
+        assert result.success is False
+        assert nick not in session_state.maker_sessions
+        assert result.failed_makers == [nick]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "change_addr",
+        [
+            "bcrt1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpvxat9t",
+            "BCRT1QQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPVXAT9T",
+        ],
+    )
+    async def test_rejects_maker_with_change_address_equal_to_cj_address(self, change_addr):
+        result, session_state, nick = await self._drive_phase_auth(
+            auth_owns_utxo=True,
+            valid_btc_sig=True,
+            cj_addr="bcrt1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpvxat9t",
             change_addr=change_addr,
         )
         assert result.success is False
@@ -3531,7 +3576,7 @@ class TestNeutrinoIncompatibleMakerReplacement:
         taker._session.podle_commitment.has_neutrino_metadata.return_value = False
 
         taker_crypto, _ = make_crypto_pair()
-        maker = MakerSession(nick="J5err", offer=_simple_offer("J5err"))
+        maker = MakerSession(nick="J5err", offer=_simple_offer("J5err"), pubkey_extended=True)
         maker.crypto = taker_crypto
         taker._session.maker_sessions = {"J5err": maker}
 
@@ -3586,6 +3631,8 @@ class TestReplacementTargetRestoration:
         taker.config.taker_utxo_age = 1
         taker.config.taker_utxo_amtpercent = 20
         taker.config.max_fee_rate_sat_vb = 100.0
+        taker.backend = MagicMock()
+        taker.backend.requires_neutrino_metadata.return_value = False
         taker.directory_client = MagicMock()
         taker.directory_client.clients = {}
         taker.directory_client.prefer_direct_connections = False
@@ -3811,7 +3858,9 @@ class TestReplacementTargetRestoration:
         assert below_floor_taker._session.last_failure_reason is not None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("excluded_field", ["unavailable_makers", "over_budget_makers"])
+    @pytest.mark.parametrize(
+        "excluded_field", ["unavailable_makers", "over_budget_makers", "unroutable_makers"]
+    )
     async def test_auth_hard_excludes_unavailable_maker_without_ignoring(self, excluded_field):
         taker = self._make_taker(minimum_makers=1, target_makers=2, current_makers=1)
         survivor = next(iter(taker._session.maker_sessions.values()))
@@ -4278,7 +4327,7 @@ class TestIncrementalPhaseTopUp:
 
     @staticmethod
     def _filled_maker(nick: str) -> MakerSession:
-        maker = MakerSession(nick=nick, offer=_simple_offer(nick))
+        maker = MakerSession(nick=nick, offer=_simple_offer(nick), pubkey_extended=True)
         peer = CryptoSession()
         maker.pubkey = peer.get_pubkey_hex()
         maker.crypto = CryptoSession()

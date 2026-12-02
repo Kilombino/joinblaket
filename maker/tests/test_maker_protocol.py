@@ -1606,6 +1606,88 @@ XBT_SPENT = [
 ]
 
 
+@pytest.mark.parametrize(
+    ("locktime", "signs"),
+    [
+        (0, True),
+        (901, True),
+        (1000, True),
+        (1006, True),
+        (1007, False),
+        (500_000_000, False),
+        (0x7FFFFFFF, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_maker_refuses_locktime_beyond_current_height(locktime: int, signs: bool) -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from maker.coinjoin import CoinJoinSession, CoinJoinState
+
+    wallet = MagicMock()
+    wallet.network = "regtest"
+    backend = MagicMock()
+    backend.requires_neutrino_metadata.return_value = False
+    backend.get_block_height = AsyncMock(return_value=1000)
+    session = CoinJoinSession(
+        taker_nick="J5LocktimeTaker",
+        offer=MagicMock(),
+        wallet=wallet,
+        backend=backend,
+    )
+    session.state = CoinJoinState.IOAUTH_SENT
+    sign = AsyncMock(return_value=[])
+
+    with (
+        patch("maker.coinjoin.verify_unsigned_transaction", return_value=(True, "")),
+        patch.object(session, "_sign_transaction", new=sign),
+    ):
+        success, response = await session.handle_tx(_maker_signing_tx(session, locktime=locktime))
+
+    assert success is False
+    if signs:
+        sign.assert_awaited_once()
+    else:
+        sign.assert_not_awaited()
+        assert "locktime" in response["error"]
+        assert session.state == CoinJoinState.FAILED
+
+
+@pytest.mark.parametrize(
+    ("version", "sequence", "rejected"),
+    [
+        (1, 1, False),
+        (2, 0, False),
+        (2, 0x00400000, False),
+        (2, 0xFFFFFFFE, False),
+        (2, 1, True),
+        (3, 0x00400001, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_maker_relative_locktime_policy(version: int, sequence: int, rejected: bool) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from jmcore.bitcoin import parse_transaction
+
+    from maker.coinjoin import CoinJoinSession
+
+    backend = MagicMock()
+    backend.get_block_height = AsyncMock()
+    session = CoinJoinSession(
+        taker_nick="J5LocktimeTaker",
+        offer=MagicMock(),
+        wallet=MagicMock(),
+        backend=backend,
+    )
+    tx = parse_transaction(_maker_signing_tx(session, version=version, sequence=sequence))
+
+    error = await session._locktime_error(tx)
+
+    assert error == ("Transaction input has a BIP68 relative locktime" if rejected else None)
+    backend.get_block_height.assert_not_awaited()
+
+
 def _fee_policy_tx(output_value: int) -> str:
     from jmcore.bitcoin import TxInput, TxOutput, serialize_transaction
 
@@ -1617,7 +1699,14 @@ def _fee_policy_tx(output_value: int) -> str:
     ).hex()
 
 
-def _maker_signing_tx(session: CoinJoinSession, input_txid: str = "aa" * 32) -> str:
+def _maker_signing_tx(
+    session: CoinJoinSession,
+    input_txid: str = "aa" * 32,
+    locktime: int = 0,
+    *,
+    version: int = 2,
+    sequence: int = 0xFFFFFFFF,
+) -> str:
     """Valid regtest outputs for tests that simulate the signing boundary."""
     from jmcore.bitcoin import TxInput, TxOutput, scriptpubkey_to_address, serialize_transaction
 
@@ -1626,13 +1715,13 @@ def _maker_signing_tx(session: CoinJoinSession, input_txid: str = "aa" * 32) -> 
     session.cj_address = scriptpubkey_to_address(cj_script, "regtest")
     session.change_address = scriptpubkey_to_address(change_script, "regtest")
     return serialize_transaction(
-        version=2,
-        inputs=[TxInput.from_hex(input_txid, 0), TxInput.from_hex("bb" * 32, 1)],
+        version=version,
+        inputs=[TxInput.from_hex(input_txid, 0), TxInput.from_hex("bb" * 32, 1, sequence=sequence)],
         outputs=[
             TxOutput(value=18_000, script=cj_script),
             TxOutput(value=1_000, script=change_script),
         ],
-        locktime=0,
+        locktime=locktime,
     ).hex()
 
 
@@ -2071,7 +2160,7 @@ async def test_maker_does_not_sign_after_input_ownership_loss(tmp_path):
         patch("maker.coinjoin.verify_unsigned_transaction", return_value=(True, "")),
         patch.object(session, "_sign_transaction", new=sign),
     ):
-        success, response = await session.handle_tx("00")
+        success, response = await session.handle_tx(_maker_signing_tx(session))
 
     assert success is False
     assert "ownership was lost" in response["error"]
@@ -2560,3 +2649,50 @@ async def test_xbt_maker_refuses_to_sign_without_every_input(failure: str):
     assert session.signing_boundary_crossed is False
     assert session.state == CoinJoinState.FAILED
     assert error["error"]
+
+
+@pytest.mark.parametrize("neutrino_backend", [False, True])
+async def test_pubkey_reply_always_carries_a_space_separated_extension(neutrino_backend):
+    """Takers trust a ``!pubkey`` only when a field follows the key after one ASCII
+    space, because a key-only body could be another signed message re-labelled.
+    Our reply must keep that shape regardless of backend.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from jmcore.models import Offer, OfferType
+
+    from maker.coinjoin import CoinJoinSession
+    from maker.protocol_handlers import ProtocolHandlersMixin
+
+    backend = MagicMock()
+    backend.requires_neutrino_metadata.return_value = neutrino_backend
+    offer = Offer(
+        counterparty="J5Maker",
+        ordertype=OfferType.SW0_RELATIVE,
+        oid=0,
+        minsize=10_000,
+        maxsize=100_000_000,
+        txfee=0,
+        cjfee="0.0003",
+    )
+    session = CoinJoinSession(
+        taker_nick="J5Taker", offer=offer, wallet=MagicMock(), backend=backend
+    )
+    success, data = await session.handle_fill(
+        amount=1_000_000, commitment="aa" * 32, taker_pk=CryptoSession().get_pubkey_hex()
+    )
+    assert success
+
+    client = MagicMock()
+    client.send_private_message = AsyncMock()
+    bot = MagicMock()
+    bot._generation_clients.return_value = {"directory.test:5222": client}
+    await ProtocolHandlersMixin._send_response(bot, "J5Taker", "pubkey", data, generation_id=0)
+
+    client.send_private_message.assert_awaited_once()
+    _, command, body = client.send_private_message.await_args.args
+    assert command == "pubkey"
+    fields = body.split(" ")
+    assert fields == [data["nacl_pubkey"], "features=neutrino_compat"]
+    assert len(fields[0]) == 64
+    assert not any(ch.isspace() for field in fields for ch in field)

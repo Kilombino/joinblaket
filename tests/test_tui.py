@@ -4,6 +4,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -269,11 +270,13 @@ def test_tui_main_menu_arguments_and_cancellation(
         "--menu",
         "\\nActive Wallet: active wallet | Maker Bot: "
         f"{'RUNNING' if maker_running else 'STOPPED'}\nFingerprint:   0123456789abcdef",
-        "21" if raspiblitz else "18",
+        "24" if raspiblitz else "21",
         "64",
-        "8" if raspiblitz else "7",
+        "9" if raspiblitz else "8",
         "S",
         "Send Bitcoin",
+        "R",
+        "Receive Bitcoin",
         "W",
         "Wallet Management",
         "M",
@@ -297,6 +300,474 @@ def test_tui_main_menu_arguments_and_cancellation(
         assert not (tmp_path / "menu-2.args").exists()
     else:
         assert result.stdout.splitlines() == ["CHOICE=W STATUS=0"] * 2
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "success",
+        "success_default",
+        "invalid_then_valid",
+        "mixdepth_too_large",
+        "mixdepth_huge",
+        "effective_count_larger",
+        "count_unavailable",
+        "cancel",
+        "cancel_label",
+        "wallet_error",
+    ],
+)
+def test_tui_receive_flow(tmp_path: Path, scenario: str) -> None:
+    """The Receive flow derives a fresh deposit address via jm-wallet address new."""
+    content = SCRIPT_PATH.read_text()
+    functions = "\n".join(
+        _extract_script_function(content, name)
+        for name in ("prompt_param", "to_int", "receive_address_flow")
+    )
+    choices: list[str]
+    jmwallet_rc = 0
+    # The effective count comes from jmcore settings (environment included),
+    # not a TOML value read once at startup.
+    mixdepth_count = "5"
+    if scenario == "success":
+        choices = ["2", "my label"]
+    elif scenario == "success_default":
+        choices = ["", ""]
+    elif scenario == "invalid_then_valid":
+        choices = ["abc", "2", ""]
+    elif scenario == "mixdepth_too_large":
+        choices = ["5", "2", ""]
+    elif scenario == "mixdepth_huge":
+        choices = ["99999999999999999999999", "2", ""]
+    elif scenario == "effective_count_larger":
+        mixdepth_count = "8"
+        choices = ["7", ""]
+    elif scenario == "count_unavailable":
+        # Unknown count: no upper bound in the TUI; jm-wallet validates.
+        mixdepth_count = ""
+        choices = ["7", ""]
+    elif scenario == "cancel":
+        choices = ["CANCEL"]
+    elif scenario == "cancel_label":
+        choices = ["1", "CANCEL"]
+    else:
+        choices = ["", ""]
+        jmwallet_rc = 1
+    choices_file = tmp_path / "choices"
+    choices_file.write_text("".join(f"{choice}\n" for choice in choices))
+    call_log = tmp_path / "calls.log"
+    script = (
+        functions
+        + f"""
+CALL_LOG={shlex.quote(str(call_log))}
+CHOICES={shlex.quote(str(choices_file))}
+JMWALLET_RC={jmwallet_rc}
+get_wallet_mixdepth_count() {{ printf '%s\\n' {shlex.quote(mixdepth_count)}; }}
+ensure_active_wallet() {{ printf 'ensure_active_wallet\\n' >> "$CALL_LOG"; }}
+ensure_wallet_password() {{ :; }}
+ensure_wallet_unlocked_global() {{ :; }}
+pause() {{ :; }}
+whiptail() {{
+    case " $* " in
+      *" --msgbox "*)
+        local IFS=$'\\x1f'
+        printf '%s\\n' "${{*//$'\\n'/ }}" >> "$CALL_LOG"
+        return 0
+        ;;
+    esac
+    local IFS=$'\\x1f'
+    printf '%s\\n' "${{*//$'\\n'/ }}" >> "$CALL_LOG"
+    local choice
+    if [ -s "$CHOICES" ]; then
+        choice=$(head -n 1 "$CHOICES")
+        sed -i 1d "$CHOICES"
+    else
+        choice=CANCEL
+    fi
+    [ "$choice" = CANCEL ] && return 1
+    printf '%s' "$choice" >&2
+}}
+jm-wallet() {{
+    local IFS=$'\\x1f'
+    printf '%s\\n' "$*" >> "$CALL_LOG"
+    if [ "$JMWALLET_RC" -ne 0 ]; then
+        printf 'jm-wallet: backend unreachable\\n' >&2
+        return "$JMWALLET_RC"
+    fi
+    printf 'bcrt1qreceivetestaddress\\n'
+}}
+receive_address_flow
+"""
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    cancelled = scenario in ("cancel", "cancel_label")
+    assert result.returncode == (1 if cancelled else 0), result.stderr
+    calls = [line.split("\x1f") for line in call_log.read_text().splitlines()]
+    # Wallet activation can persist an auto-selected wallet, so it must not
+    # run before the user has answered every prompt.
+    assert (["ensure_active_wallet"] in calls) is not cancelled
+    jmwallet_calls = [call for call in calls if call[:2] == ["address", "new"]]
+    msgboxes = [
+        call[call.index("--msgbox") + 1] for call in calls if "--msgbox" in call
+    ]
+    if scenario == "success":
+        assert jmwallet_calls == [["address", "new", "2", "--label", "my label"]]
+        box_calls = [call for call in calls if "--msgbox" in call]
+        assert box_calls[0][-2:] == ["13", "70"]
+        # Goldstring: the exact composed dialog text (newlines flattened to
+        # spaces by the mock log); variable parts are mixdepth and address.
+        assert msgboxes[0] == (
+            "Fresh deposit address (mixdepth 2):  "
+            "bcrt1qreceivetestaddress  "
+            'Reserved under label "my label".  '
+            "Only send bitcoin that should end up in this wallet."
+        )
+    elif scenario == "success_default":
+        assert jmwallet_calls == [["address", "new", "0"]]
+        box_calls = [call for call in calls if "--msgbox" in call]
+        assert box_calls[0][-2:] == ["11", "70"]
+        assert any(
+            "bcrt1qreceivetestaddress" in box and "mixdepth 0" in box
+            for box in msgboxes
+        )
+    elif scenario == "invalid_then_valid":
+        assert any(
+            "Mixdepth must be a non-negative integer." in box for box in msgboxes
+        )
+        assert jmwallet_calls == [["address", "new", "2"]]
+    elif scenario == "mixdepth_too_large":
+        # The configured mixdepth count bounds the input; the rejected
+        # value never reaches jm-wallet.
+        assert any("Mixdepth must be 0-4." in box for box in msgboxes)
+        assert jmwallet_calls == [["address", "new", "2"]]
+    elif scenario == "mixdepth_huge":
+        assert msgboxes[0] == "Mixdepth must be 0-4."
+        assert jmwallet_calls == [["address", "new", "2"]]
+        assert "integer expression" not in result.stderr
+    elif scenario in ("effective_count_larger", "count_unavailable"):
+        assert not any("Mixdepth must be" in box for box in msgboxes)
+        assert jmwallet_calls == [["address", "new", "7"]]
+    elif cancelled:
+        assert not jmwallet_calls
+        assert not msgboxes
+    else:
+        assert jmwallet_calls == [["address", "new", "0"]]
+        assert "Could not generate a deposit address." in result.stdout
+        assert not any("bcrt1qreceivetestaddress" in box for box in msgboxes)
+
+
+RESERVED_LIST_OUTPUT = (
+    "Reserved addresses (2):\n"
+    '  md0  bcrt1qlistaddrone  "label one"\n'
+    "  md1  bcrt1qlistaddrtwo\n"
+)
+
+
+def _run_address_function(
+    tmp_path: Path,
+    function_name: str,
+    *,
+    choices: list[str],
+    list_output: str,
+    list_fail: bool = False,
+    release_fail: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run one address-handling flow function with mocked helpers and CLI."""
+    content = SCRIPT_PATH.read_text()
+    call_log = tmp_path / "calls.log"
+    choices_file = tmp_path / "choices"
+    choices_file.write_text("".join(f"{choice}\n" for choice in choices))
+    helpers = "\n".join(
+        _extract_script_function(content, name)
+        for name in ("load_reserved_addresses", "reserved_menu_rows", function_name)
+    )
+    script = (
+        helpers
+        + f"""
+CALL_LOG={shlex.quote(str(call_log))}
+CHOICES={shlex.quote(str(choices_file))}
+LIST_TEXT={shlex.quote(list_output)}
+LIST_RC={1 if list_fail else 0}
+RELEASE_RC={1 if release_fail else 0}
+ensure_active_wallet() {{ :; }}
+ensure_wallet_password() {{ :; }}
+ensure_wallet_unlocked_global() {{ :; }}
+pause() {{ :; }}
+whiptail() {{
+    local kind
+    case " $* " in
+      *" --msgbox "*) kind=msgbox ;;
+      *" --yesno "*) kind=yesno ;;
+      *) kind=other ;;
+    esac
+    local IFS=$'\x1f'
+    local flat
+    flat=$(printf '%s' "$*" | tr '\\n' ' ')
+    printf '%s\n' "$flat" >> "$CALL_LOG"
+    local choice
+    if [ -s "$CHOICES" ]; then
+        choice=$(head -n 1 "$CHOICES")
+        sed -i 1d "$CHOICES"
+    else
+        choice=CANCEL
+    fi
+    if [ "$kind" = msgbox ]; then
+        return 0
+    fi
+    if [ "$kind" = yesno ]; then
+        if [ "$choice" = yes ]; then return 0; else return 1; fi
+    fi
+    if [ "$choice" = CANCEL ]; then return 1; fi
+    printf '%s' "$choice" >&2
+}}
+jm-wallet() {{
+    local IFS=$'\x1f'
+    printf '%s\n' "$*" >> "$CALL_LOG"
+    if [ "$1:$2" = address:list ] && [ "$LIST_RC" -ne 0 ]; then
+        printf 'jm-wallet: backend unreachable\n' >&2
+        return 1
+    fi
+    if [ "$1:$2" = address:release ]; then
+        if [ "$RELEASE_RC" -ne 0 ]; then
+            printf 'jm-wallet: release failed\n' >&2
+            return 1
+        fi
+        printf 'Released reservation for bcrt1qlistaddrone.\n'
+        return 0
+    fi
+    printf '%s' "$LIST_TEXT"
+}}
+{function_name}
+"""
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, timeout=15
+    )
+    return result, call_log
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["success", "many_entries", "empty", "list_error"],
+)
+def test_tui_list_reserved_addresses(tmp_path: Path, scenario: str) -> None:
+    """The LIST flow shows the reserved addresses in a scrollable menu."""
+    if scenario == "success":
+        list_output = RESERVED_LIST_OUTPUT
+    elif scenario == "many_entries":
+        list_output = "".join(
+            f'  md{i % 5}  bcrt1qentry{i:02d}aaaa  "say "hi" {i}"\n' for i in range(30)
+        )
+    else:
+        list_output = ""
+    result, call_log = _run_address_function(
+        tmp_path,
+        "list_reserved_addresses",
+        choices=[],
+        list_output=list_output,
+        list_fail=scenario == "list_error",
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [line.split("\x1f") for line in call_log.read_text().splitlines()]
+    msgboxes = [
+        call[call.index("--msgbox") + 1] for call in calls if "--msgbox" in call
+    ]
+    menus = [call for call in calls if "--menu" in call]
+    if scenario == "success":
+        assert not msgboxes
+        assert len(menus) == 1
+        menu = menus[0]
+        assert "--nocancel" in menu
+        assert menu[menu.index("--ok-button") + 1] == "Close"
+        start = menu.index("--menu")
+        assert menu[start + 2 : start + 5] == ["13", "78", "2"]
+        assert menu[start + 5 :] == [
+            "bcrt1qlistaddrone",
+            'md0  "label one"',
+            "bcrt1qlistaddrtwo",
+            "md1",
+        ]
+    elif scenario == "many_entries":
+        # Long lists scroll inside a capped menu instead of overflowing a
+        # fixed message box; labels containing quotes stay intact.
+        menu = menus[0]
+        start = menu.index("--menu")
+        assert menu[start + 2 : start + 5] == ["23", "78", "12"]
+        items = menu[start + 5 :]
+        assert len(items) == 60
+        assert items[-2:] == ["bcrt1qentry29aaaa", 'md4  "say "hi" 29"']
+    elif scenario == "empty":
+        assert msgboxes == ["No reserved addresses."]
+    else:
+        assert not msgboxes
+        assert "Could not list reserved addresses." in result.stdout
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "success",
+        "no_confirm",
+        "menu_cancel",
+        "empty_list",
+        "unparseable",
+        "many_entries",
+        "list_error",
+        "release_error",
+        "success_unlabeled",
+    ],
+)
+def test_tui_release_reserved_address(tmp_path: Path, scenario: str) -> None:
+    """The RELEASE flow picks a reserved address, confirms it, then releases it."""
+    choices: list[str]
+    list_fail = False
+    release_fail = False
+    if scenario == "success":
+        choices = ["bcrt1qlistaddrone", "yes"]
+    elif scenario == "success_unlabeled":
+        choices = ["bcrt1qlistaddrtwo", "yes"]
+    elif scenario == "no_confirm":
+        choices = ["bcrt1qlistaddrone", "no"]
+    elif scenario == "menu_cancel":
+        choices = ["CANCEL"]
+    elif scenario == "empty_list":
+        choices = []
+    elif scenario == "unparseable":
+        choices = []
+    elif scenario == "many_entries":
+        choices = ["CANCEL"]
+    elif scenario == "list_error":
+        choices = []
+        list_fail = True
+    else:
+        choices = ["bcrt1qlistaddrone", "yes"]
+        release_fail = True
+    if scenario == "empty_list":
+        list_output = "No reserved addresses."
+    elif scenario == "unparseable":
+        list_output = "Unexpected address list format from a future CLI version."
+    elif scenario == "many_entries":
+        list_output = "".join(
+            '  md0  bcrt1qentry{:02d}aaaa  "entry label {}"'.format(i, i) + chr(10)
+            for i in range(15)
+        )
+    else:
+        list_output = RESERVED_LIST_OUTPUT
+    result, call_log = _run_address_function(
+        tmp_path,
+        "release_reserved_address",
+        choices=choices,
+        list_output=list_output,
+        list_fail=list_fail,
+        release_fail=release_fail,
+    )
+    assert result.returncode == (1 if scenario == "list_error" else 0), result.stderr
+    calls = [line.split("\x1f") for line in call_log.read_text().splitlines()]
+    releases = [call for call in calls if call[:2] == ["address", "release"]]
+    menus = [call for call in calls if "--menu" in call]
+    yesnos = [call for call in calls if "--yesno" in call]
+    msgboxes = [
+        call[call.index("--msgbox") + 1] for call in calls if "--msgbox" in call
+    ]
+    if scenario == "success":
+        # The release only applies to the reservation the user confirmed.
+        assert releases == [
+            ["address", "release", "bcrt1qlistaddrone", "--expect-label", "label one"]
+        ]
+        assert any("bcrt1qlistaddrone" in call for call in menus)
+        assert any('md0  "label one"' in " ".join(call) for call in menus)
+        assert len(yesnos) == 1 and "bcrt1qlistaddrone" in " ".join(yesnos[0])
+        assert len(msgboxes) == 1
+        # Goldstring: confirmation and success dialog texts, exact (flattened).
+        assert yesnos[0][3] == (
+            "Release reservation for:  "
+            "bcrt1qlistaddrone  "
+            "Label: label one  "
+            "The address can be issued again unless it already has on-chain history."
+        )
+        assert msgboxes[0] == (
+            "Reservation removed for:  "
+            "bcrt1qlistaddrone  "
+            "Label: label one  "
+            "The address can be issued again unless it already has on-chain history."
+        )
+        # Geometry: both boxes 14 rows x 70 cols so a 62-char bech32 address
+        # fits on its own line.
+        assert yesnos[0][-3:-1] == ["14", "70"]
+        box_calls = [call for call in calls if "--msgbox" in call]
+        assert box_calls[0][-2:] == ["14", "70"]
+    elif scenario == "success_unlabeled":
+        # An unlabeled reservation is released only while it stays unlabeled.
+        assert releases == [
+            ["address", "release", "bcrt1qlistaddrtwo", "--expect-label", ""]
+        ]
+        assert yesnos[0][-3:-1] == ["12", "70"]
+        assert len(msgboxes) == 1 and "Label:" not in msgboxes[0]
+    elif scenario == "no_confirm":
+        assert not releases
+        assert len(yesnos) == 1
+        assert not msgboxes
+    elif scenario == "menu_cancel":
+        assert not releases and not yesnos and not msgboxes
+    elif scenario == "empty_list":
+        assert msgboxes == ["No reserved addresses."]
+        assert not menus and not releases
+    elif scenario == "unparseable":
+        # Non-empty but unparseable list output must NOT claim an empty list;
+        # the raw output is shown instead.
+        assert msgboxes == [
+            "Could not parse the address list. Raw output:  "
+            "Unexpected address list format from a future CLI version."
+        ]
+        assert not menus and not releases
+    elif scenario == "many_entries":
+        # Picker list height is capped at 12 rows: height 23 = 12 + 11.
+        assert menus, "picker menu expected"
+        assert menus[0][4:7] == ["23", "78", "12"]
+        assert not releases
+    elif scenario == "list_error":
+        assert not menus and not releases
+        assert "Could not list reserved addresses." in result.stdout
+    else:
+        assert releases == [
+            ["address", "release", "bcrt1qlistaddrone", "--expect-label", "label one"]
+        ]
+        assert not msgboxes
+        assert "Could not release the address." in result.stdout
+        assert "nothing was changed" in result.stdout
+
+
+def test_tui_mixdepth_count_follows_effective_settings(tmp_path: Path) -> None:
+    """The Receive bound uses the same settings sources as jm-wallet."""
+    config = tmp_path / "config.toml"
+    config.write_text("[wallet]\nmixdepth_count = 3\n")
+    script = (
+        _extract_script_function(SCRIPT_PATH.read_text(), "get_wallet_mixdepth_count")
+        + "\nget_wallet_mixdepth_count\n"
+    )
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("WALLET__")
+    } | {"TUI_PYTHON": sys.executable, "CONFIG_FILE": str(config)}
+
+    def run(env: dict[str, str]) -> str:
+        return subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        ).stdout.strip()
+
+    assert run(base_env) == "3"
+    assert run(base_env | {"WALLET__MIXDEPTH_COUNT": "8"}) == "8"
 
 
 @pytest.mark.parametrize(
@@ -402,6 +873,68 @@ while true; do
     width = int(args[prompt_index + 2])
     assert len(header.splitlines()) == 2
     assert all(len(line) <= width - 4 for line in header.splitlines())
+
+
+def test_tui_addr_submenu_box_fits_header_and_wallet_line(tmp_path: Path) -> None:
+    """The ADDR menu height fits header + wallet line + 4 entries.
+
+    Regression (F9): the header prompt was added without raising the box
+    height from 13; whiptail clipped the prompt and the fingerprint line
+    vanished from the display. The menu renders 5 prompt lines (blank +
+    two header lines + blank + wallet line) plus 4 entries; height 19
+    matches the Wallet Info submenu, which embeds the same header shape.
+    """
+    content = SCRIPT_PATH.read_text()
+    flow = content.split("\n          ADDR)\n", 1)[1].split("\n              ;;", 1)[0]
+    functions = "\n".join(
+        _extract_script_function(content, name)
+        for name in (
+            "truncate_wallet_name",
+            "wallet_identity_summary",
+            "update_wallet_header",
+            "menu_header",
+            "check_stale_wallet",
+        )
+    )
+    args_file = tmp_path / "dialog.args"
+    wallet_file = tmp_path / "aaaaaaaaaaaaaaa.mnemonic"
+    wallet_file.write_bytes(b"x")
+    script = (
+        functions
+        + """
+CURRENT_WALLET="$1"
+MAKER_STATUS=STOPPED
+wallet_identity_summary() { printf 0123456789abcdef; }
+get_mnemonic_file() { printf %s "$CURRENT_WALLET"; }
+show_config_save_error() { :; }
+clear_active_wallet_config() { return 1; }
+whiptail() { printf '%s\\0' "$@" > "$ARGS_FILE"; return 1; }
+"""
+        + flow
+    )
+    subprocess.run(
+        ["bash", "-c", script, "bash", str(wallet_file)],
+        env=os.environ | {"TUI_PYTHON": sys.executable, "ARGS_FILE": str(args_file)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    args = args_file.read_bytes().decode().rstrip("\0").split("\0")
+    prompt_index = args.index("--menu") + 1
+    prompt = args[prompt_index].replace("\\n", "\n")
+    height = int(args[prompt_index + 1])
+    width = int(args[prompt_index + 2])
+    lines = prompt.lstrip("\n").split("\n\n", 1)[0].splitlines()
+    # Header must be complete (2 lines) and the wallet line present.
+    assert lines == [
+        "Active Wallet: aaaaaaaaaaaaaaa.mnemonic | Maker Bot: STOPPED",
+        "Fingerprint:   0123456789abcdef",
+    ]
+    assert "Wallet: aaaaaaaaaaaaaaa.mnemonic" in prompt
+    # Height budget: 5 prompt lines + 4 entries + whiptail chrome.
+    assert height == 19
+    assert width == 78
 
 
 def test_tui_prefers_its_virtual_environment() -> None:
@@ -2559,7 +3092,7 @@ def test_tui_pause_before_clear_on_cli_errors() -> None:
     assert pause_pos < clear_pos, "RESTART: pause must come before clear in error block"
 
     # Check Wallet NEW error path
-    new = content.split("NEW)")[1].split(";;")[0]
+    new = content.split("NEW)\n")[1].split(";;")[0]
     after_res = new.split("RESULT=$?")[1]
     else_block = after_res.split("else")[1].split("fi")[0]
     assert "pause" in else_block, "NEW missing pause"
@@ -2925,7 +3458,7 @@ def _menu_snippet(content: str, array_name: str) -> str:
 
 @pytest.mark.parametrize(
     ("gate_open", "expect_entries", "height", "listheight"),
-    [(0, True, "23", "12"), (1, False, "21", "10")],
+    [(0, True, "24", "13"), (1, False, "22", "11")],
 )
 def test_tui_wallet_menu_identity_entry_gating(
     tmp_path: Path, gate_open: int, expect_entries: bool, height: str, listheight: str
@@ -3065,34 +3598,77 @@ def test_freeze_sorts_utxos_by_path_not_mixdepth_value() -> None:
     assert [u.txid for u in utxos] == ["b", "e", "d", "c", "a"]
 
 
-def test_freeze_address_truncation_for_long_addresses() -> None:
-    """FB addresses >42 chars must be truncated with ... in middle."""
-    from jmwallet.cli.freeze import _format_freeze_address
+def test_freeze_row_truncates_long_addresses_in_middle() -> None:
+    """FB addresses longer than the address column get middle-ellipsised."""
+    from jmwallet.utxo_tui import ADDRESS_COL_WIDTH, format_utxo_line
 
-    # Long FB address (62 chars).
     long_addr = "bc1qa82tuh6vnq0ukc9y5wk4dggxtfqqmn7e9teefea4wn5jle59d6rq98j8jg"
+    assert len(long_addr) > ADDRESS_COL_WIDTH
 
-    truncated = _format_freeze_address(long_addr, prev_address="")
+    line = format_utxo_line(
+        _make_freeze_utxo("a", mixdepth=0, path="m/84'/0'/0'/0/0", address=long_addr),
+        max_width=120,
+        term_width=120,
+        columns=[("address", ADDRESS_COL_WIDTH)],
+        mark_title="F",
+    )
 
-    assert len(truncated) == 42
-    assert "..." in truncated
-    assert truncated == "bc1qa82tuh6vnq0ukc9y...4wn5jle59d6rq98j8jg"
+    # Middle-ellipsis contract: prefix 19, "..." (3), suffix 20 — the cell
+    # fills the column exactly (prefix_len = (ADDRESS_COL_WIDTH - 3) // 2).
+    # format_utxo_line emits no mark cell, so the line starts with the first
+    # real column and ends with the shared " |" row border.
+    expected = re.escape(long_addr[:19]) + r"\.\.\." + re.escape(long_addr[-20:])
+    assert re.fullmatch(expected + r" \|", line)
 
 
-def test_freeze_short_address_not_truncated() -> None:
-    """Short addresses (<=42 chars) must be shown verbatim."""
-    from jmwallet.cli.freeze import _format_freeze_address
+def test_freeze_row_shows_short_address_verbatim() -> None:
+    """Addresses fitting the address column must be shown verbatim."""
+    from jmwallet.utxo_tui import ADDRESS_COL_WIDTH, format_utxo_line
 
-    addr = "bc1qshortaddress"
-    assert _format_freeze_address(addr, prev_address="") == addr
+    line = format_utxo_line(
+        _make_freeze_utxo(
+            "a", mixdepth=0, path="m/84'/0'/0'/0/0", address="bc1qshortaddress"
+        ),
+        max_width=120,
+        term_width=120,
+        columns=[("address", ADDRESS_COL_WIDTH)],
+        mark_title="F",
+    )
+
+    assert "bc1qshortaddress" in line
 
 
-def test_freeze_duplicate_address_collapsed_to_spaces() -> None:
-    """Duplicate addresses must show spaces on subsequent rows."""
-    from jmwallet.cli.freeze import _format_freeze_address
+def test_freeze_rows_show_duplicate_addresses_on_every_row() -> None:
+    """Duplicate addresses stay visible: every row carries its own address.
 
-    addr_str = _format_freeze_address("bc1qtest", prev_address="bc1qtest")
-    assert addr_str == " " * 42
+    Inverts the pre-redesign behaviour (later rows collapsed the address
+    column to spaces) — #673 keeps each row self-describing. Two distinct
+    UTXOs sharing one address must both render it.
+    """
+    from jmwallet.cli.freeze import _build_display_items
+    from jmwallet.utxo_tui import ADDRESS_COL_WIDTH, format_utxo_line
+
+    shared_addr = "bc1qtest"
+    utxo_a = _make_freeze_utxo(
+        "a", mixdepth=0, path="m/84'/0'/0'/0/0", address=shared_addr
+    )
+    utxo_b = _make_freeze_utxo(
+        "b", mixdepth=0, path="m/84'/0'/0'/0/1", address=shared_addr
+    )
+
+    rows = [
+        format_utxo_line(
+            utxo,
+            max_width=120,
+            term_width=120,
+            columns=[("address", ADDRESS_COL_WIDTH)],
+            mark_title="F",
+        )
+        for utxo in _build_display_items([utxo_a, utxo_b])
+    ]
+
+    assert len(rows) == 2
+    assert sum(shared_addr in row for row in rows) == 2
 
 
 def test_freeze_build_display_items_inserts_separators() -> None:
@@ -3155,37 +3731,43 @@ def test_freeze_seek_selectable_returns_start_when_nothing_selectable() -> None:
     assert _seek_selectable(items, 0, 1) == 0
 
 
-def test_freeze_build_utxo_line_contains_address_and_amount() -> None:
-    """The rendered line must include the address, amount, and outpoint."""
-    from jmwallet.cli.freeze import _build_utxo_line
+def test_freeze_row_contains_mixdepth_address_and_amount() -> None:
+    """The rendered row carries mixdepth, address, and formatted amount.
 
-    utxo = _make_freeze_utxo(
-        "deadbeefcafe",
-        mixdepth=3,
-        path="m/84'/0'/3'/0/0",
-        address="bc1qexample",
-        value=123456,
+    The outpoint is no longer a row column: the redesign moved it to the
+    footer status line (covered by the freeze rendering component tests).
+    """
+    from jmwallet.utxo_tui import format_utxo_line
+
+    line = format_utxo_line(
+        _make_freeze_utxo(
+            "deadbeefcafe",
+            mixdepth=3,
+            path="m/84'/0'/3'/0/0",
+            address="bc1qexample",
+            value=123456,
+        ),
+        max_width=120,
+        term_width=120,
+        columns=[("MD", 2), ("address", 12), ("sats", 9)],
+        mark_title="F",
     )
 
-    line = _build_utxo_line(utxo, prev_address="")
-
+    assert line.split(" |")[0].strip() == "m3"
     assert "bc1qexample" in line
-    assert "123,456 sats" in line
-    assert "m3" in line
-    assert "deadbeef...:0" in line
-    # A second row with the same address collapses the address column.
-    repeated = _build_utxo_line(utxo, prev_address="bc1qexample")
-    assert "bc1qexample" not in repeated
+    assert "123,456" in line
 
 
-def test_freeze_build_utxo_line_marks_unfrozen_locked_bond_special() -> None:
-    """A still-locked fidelity bond shows [!] until it is frozen.
+def test_freeze_row_marks_still_locked_bond_with_lock_state() -> None:
+    """A still-locked bond renders tag fb-a; frozen wins the State column.
 
-    [!] highlights the bond's special role (unspendable on-chain until its
-    timelock expires); once the user freezes the bond, the row shows [F]
-    like any frozen UTXO. The [FB-LOCKED] suffix carries the identity.
+    Row-level identity of the old [!]/[FB-LOCKED] rendering: the [!] mark
+    is prefixed by the freeze draw loop (component-tested), while the row
+    itself describes the bond through the tag and State columns. A frozen
+    still-locked bond shows frozn — the user lock wins over the timelock.
     """
-    from jmwallet.cli.freeze import _build_utxo_line
+    from jmwallet.cli.freeze import _freeze_state_col
+    from jmwallet.utxo_tui import format_utxo_line
 
     future = int(time.time()) + 86_400
     unfrozen = _make_freeze_utxo(
@@ -3195,24 +3777,29 @@ def test_freeze_build_utxo_line_marks_unfrozen_locked_bond_special() -> None:
         "frozenlocked", mixdepth=0, path="m/84'/0'/0'/0/1", locktime=future, frozen=True
     )
 
-    unfrozen_line = _build_utxo_line(unfrozen, prev_address="")
-    frozen_line = _build_utxo_line(frozen, prev_address="")
+    for utxo, state in ((unfrozen, "lock"), (frozen, "frozn")):
+        line = format_utxo_line(
+            utxo,
+            max_width=120,
+            term_width=120,
+            columns=[("address", 12), ("tag", 11), ("state", 5)],
+            mark_title="F",
+            state_override=_freeze_state_col(utxo),
+        )
+        assert "fb-a" in line
+        assert state in line
 
-    assert unfrozen_line.startswith(" [!]")
-    assert "[FB-LOCKED]" in unfrozen_line
-    assert frozen_line.startswith(" [F]")
-    assert "[FB-LOCKED]" in frozen_line
 
+def test_freeze_row_marks_expired_bond_with_spend_state() -> None:
+    """An expired bond renders tag fb-x; unfrozen it is spendable again.
 
-def test_freeze_build_utxo_line_marks_unfrozen_expired_bond_special() -> None:
-    """An expired fidelity bond shows [!] until it is frozen.
-
-    [!] highlights the bond's special role: expired unfrozen bonds are
-    auto-selected by the sweep fallback and coin control. Once the user
-    freezes the bond it shows [F] like any frozen UTXO; the [FB-EXPIRED]
-    suffix carries the identity.
+    Expired unfrozen bonds are auto-selected by the sweep fallback and
+    coin control, so the State column returns to spend; freezing the
+    bond shows frozn like any frozen UTXO. The fb-x tag carries the
+    bond identity that the old [FB-EXPIRED] suffix provided.
     """
-    from jmwallet.cli.freeze import _build_utxo_line
+    from jmwallet.cli.freeze import _freeze_state_col
+    from jmwallet.utxo_tui import format_utxo_line
 
     past = int(time.time()) - 86_400
     unfrozen_fb = _make_freeze_utxo(
@@ -3222,13 +3809,17 @@ def test_freeze_build_utxo_line_marks_unfrozen_expired_bond_special() -> None:
         "frozenfb", mixdepth=0, path="m/84'/0'/0'/0/1", locktime=past, frozen=True
     )
 
-    unfrozen_line = _build_utxo_line(unfrozen_fb, prev_address="")
-    frozen_line = _build_utxo_line(frozen_fb, prev_address="")
-
-    assert unfrozen_line.startswith(" [!]")
-    assert "[FB-EXPIRED]" in unfrozen_line
-    assert frozen_line.startswith(" [F]")
-    assert "[FB-EXPIRED]" in frozen_line
+    for utxo, state in ((unfrozen_fb, "spend"), (frozen_fb, "frozn")):
+        line = format_utxo_line(
+            utxo,
+            max_width=120,
+            term_width=120,
+            columns=[("address", 12), ("tag", 11), ("state", 5)],
+            mark_title="F",
+            state_override=_freeze_state_col(utxo),
+        )
+        assert "fb-x" in line
+        assert state in line
 
 
 def test_tui_script_uses_portable_backup_detection() -> None:

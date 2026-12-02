@@ -18,6 +18,7 @@ keeps ``Taker`` focused on lifecycle (start/stop/sync_wallet/run_schedule).
 from __future__ import annotations
 
 import asyncio
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ from jmwallet.history import (
     create_taker_history_entry,
     mark_pending_transaction_failed,
 )
+from jmwallet.wallet.service import InputVerificationUnavailableError
 from jmwallet.wallet.signing import (
     TransactionSigningError,
     create_p2wpkh_script_code,
@@ -55,7 +57,7 @@ from jmwallet.wallet.signing import (
 from jmwallet.wallet.spend import enforce_fee_rate_cap
 from loguru import logger
 
-from taker.config import BroadcastPolicy
+from taker.config import BarePubkeyPolicy, BroadcastPolicy
 from taker.models import MakerSession, PhaseResult
 from taker.orderbook import calculate_cj_fee, calculate_cj_fee_plan
 from taker.podle import ExtendedPoDLECommitment, get_eligible_podle_utxos
@@ -69,6 +71,29 @@ if TYPE_CHECKING:
     from taker.config import TakerConfig
     from taker.multi_directory import MultiDirectoryClient
     from taker.taker import Taker
+
+
+_NACL_PUBKEY_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def parse_pubkey_fields(payload: str) -> list[str] | None:
+    """Return the signed fields of a ``!pubkey`` payload, or None if malformed.
+
+    ``payload`` is the verified response data followed by the nick signing
+    pubkey and signature. Fields are split on single ASCII spaces, exactly as
+    the signature verifier splits them, and must be non-empty and free of any
+    other whitespace; the first must be a 64-hex NaCl key. A generic
+    ``split()`` would also split on tabs, letting a signed single-token body
+    (for example a commitment a legacy maker echoed back) pose as an extended
+    reply with a ``features=`` field.
+    """
+    tokens = payload.split(" ")
+    fields = tokens[:-2]
+    if not fields or not _NACL_PUBKEY_RE.fullmatch(fields[0]):
+        return None
+    if any(not field or any(ch.isspace() for ch in field) for field in fields):
+        return None
+    return fields
 
 
 @dataclass(frozen=True)
@@ -145,6 +170,8 @@ class CoinJoinSession:
         # express the build-time vs sign-time distinction explicitly).
         self.preselected_utxos: list[UTXOInfo] = []
         self.selected_utxos: list[UTXOInfo] = []
+        # Range-limited negatives only exclude a coin within this attempt.
+        self.rejected_input_outpoints: set[tuple[str, int]] = set()
         # Explicit coin control is strict: maker-fee changes and PoDLE retries
         # may not pull additional inputs from the wallet.
         self.strict_input_selection: bool = False
@@ -241,6 +268,7 @@ class CoinJoinSession:
         self.broadcast_fallback_reason = ""
         self.preselected_utxos = []
         self.selected_utxos = []
+        self.rejected_input_outpoints = set()
         self.strict_input_selection = False
         self.reserved_inputs = set()
         self.input_lock_owner = secrets.token_hex(32)
@@ -304,6 +332,44 @@ class CoinJoinSession:
                 "leases were left untouched"
             )
 
+    async def verify_own_inputs(self, utxos: list[UTXOInfo]) -> bool:
+        """Fail before disclosing or committing to unavailable local inputs."""
+        if self.backend.requires_neutrino_metadata() is not True:
+            return True
+        try:
+            rejected = await self.wallet.verify_coinjoin_inputs(utxos, self.config.taker_utxo_age)
+        except InputVerificationUnavailableError as exc:
+            self.last_failure_reason = str(exc)
+            logger.warning(self.last_failure_reason)
+            return False
+        self.rejected_input_outpoints |= rejected
+        if rejected:
+            self.last_failure_reason = "Selected wallet inputs are no longer available for CoinJoin"
+            logger.warning(self.last_failure_reason)
+            return False
+        return True
+
+    async def _expand_verified_preselected_utxos(self, mixdepth: int) -> int:
+        """Skip rejected expansion candidates without consuming their PoDLE indices."""
+        while True:
+            original = list(self.preselected_utxos)
+            added = self._expand_preselected_utxos_same_mixdepth(mixdepth)
+            if not added:
+                return 0
+            if await self.verify_own_inputs(self.preselected_utxos):
+                self.last_failure_reason = None
+                return added
+            new_outpoints = {(u.txid, u.vout) for u in self.preselected_utxos} - {
+                (u.txid, u.vout) for u in original
+            }
+            self.wallet.release_coinjoin_inputs(new_outpoints, owner=self.input_lock_owner)
+            self.reserved_inputs -= new_outpoints
+            self.preselected_utxos = original
+            if not new_outpoints & self.rejected_input_outpoints or any(
+                (u.txid, u.vout) in self.rejected_input_outpoints for u in original
+            ):
+                return 0
+
     def _expand_preselected_utxos_same_mixdepth(self, mixdepth: int) -> int:
         """Add another eligible UTXO from the same mixdepth to ``preselected_utxos``.
 
@@ -333,7 +399,9 @@ class CoinJoinSession:
             min_confirmations=self.config.taker_utxo_age,
             min_percent=self.config.taker_utxo_amtpercent,
         )
-        candidates = [u for u in eligible if (u.txid, u.vout) not in already]
+        candidates = [
+            u for u in eligible if (u.txid, u.vout) not in already | self.rejected_input_outpoints
+        ]
 
         if not candidates:
             return 0
@@ -390,15 +458,16 @@ class CoinJoinSession:
         """Parse a maker's !pubkey payload and set up its encryption session.
 
         Payload format: ``<nacl_pubkey_hex> [features=<comma-separated>]
-        <signing_pk> <sig>``. Records the maker's NaCl pubkey, parses the
-        optional features field (e.g. ``features=neutrino_compat``) into
-        ``supports_neutrino_compat``, and creates the per-maker crypto session
+        <signing_pk> <sig>`` (see :func:`parse_pubkey_fields`). Records the
+        maker's NaCl pubkey and whether the reply carried a field after it,
+        parses the optional features field (e.g. ``features=neutrino_compat``)
+        into ``supports_neutrino_compat``, and creates the per-maker crypto session
         reusing the taker keypair from ``self.crypto_session`` (the pubkey the
         maker saw in !fill). Used for both the initial fill phase and the
         mini-fill run for replacement makers, so feature detection stays
         consistent across the two paths.
 
-        Returns True on success; False on an empty payload or missing taker
+        Returns True on success; False on a malformed payload or missing taker
         crypto session (the caller drops the maker session). Exceptions from
         an invalid pubkey propagate and are handled the same way by callers.
         """
@@ -406,18 +475,19 @@ class CoinJoinSession:
             logger.error(f"No taker crypto session while processing !pubkey from {nick}")
             return False
 
-        parts = response_data.split()
-        if not parts:
-            logger.warning(f"Empty !pubkey response from {nick}")
+        fields = parse_pubkey_fields(response_data)
+        if fields is None:
+            logger.warning(f"Malformed !pubkey response from {nick}")
             return False
 
         session = self.maker_sessions[nick]
-        nacl_pubkey = parts[0]
+        nacl_pubkey = fields[0]
         session.pubkey = nacl_pubkey
+        session.pubkey_extended = len(fields) > 1
         session.responded_fill = True
 
         # Parse optional features (e.g., "features=neutrino_compat")
-        for part in parts[1:]:
+        for part in fields[1:]:
             if part.startswith("features="):
                 features_str = part[len("features=") :]
                 features = set(features_str.split(",")) if features_str else set()
@@ -709,19 +779,7 @@ class CoinJoinSession:
         # would resend !auth to compatible makers whose responses were not read.
         incompatible_makers: list[str] = []
         if taker_requires_extended:
-            for nick in list(pending_nicks):
-                session = self.maker_sessions[nick]
-                if session.supports_neutrino_compat:
-                    continue
-
-                logger.error(
-                    f"Incompatible maker {nick}: taker uses Neutrino backend but maker "
-                    f"doesn't support neutrino_compat. Taker cannot verify maker's UTXOs "
-                    f"without extended metadata (scriptpubkey + blockheight)."
-                )
-                incompatible_makers.append(nick)
-                del self.maker_sessions[nick]
-
+            incompatible_makers = self._drop_makers_without_neutrino_compat(pending_nicks)
             pending_nicks = [nick for nick in pending_nicks if nick in self.maker_sessions]
 
             # Report incompatible makers as failed so the replacement loop can
@@ -734,8 +792,25 @@ class CoinJoinSession:
                 )
                 return PhaseResult(success=False, failed_makers=incompatible_makers)
 
+        # A key-only !pubkey may be another message the maker signed, re-labelled
+        # by whoever relays it, so the key is unproven until !ioauth. Keep the
+        # revelation off any path a third party relays (see BarePubkeyPolicy).
+        unroutable_makers = await self._route_bare_pubkey_sessions(pending_nicks)
+        if unroutable_makers:
+            pending_nicks = [nick for nick in pending_nicks if nick in self.maker_sessions]
+            if len(self.maker_sessions) < self.config.minimum_makers:
+                logger.error(
+                    f"Not enough makers left to authenticate: {len(self.maker_sessions)} "
+                    f"< {self.config.minimum_makers}"
+                )
+                return PhaseResult(
+                    success=False,
+                    failed_makers=incompatible_makers,
+                    unroutable_makers=unroutable_makers,
+                )
+
         podle_revealed = False
-        for nick in pending_nicks:
+        for nick in list(pending_nicks):
             session = self.maker_sessions[nick]
             if session.crypto is None:
                 logger.error(f"No encryption session for {nick}")
@@ -774,14 +849,11 @@ class CoinJoinSession:
             )
 
             # Encrypt and send on the (possibly upgraded) session channel.
-            encrypted_revelation = session.crypto.encrypt(revelation_str)
-            await self.directory_client.send_privmsg(
-                nick,
-                "auth",
-                encrypted_revelation,
-                log_routing=True,
-                force_channel=session.comm_channel,
-            )
+            if not await self._send_auth(nick, session, session.crypto.encrypt(revelation_str)):
+                unroutable_makers.append(nick)
+                pending_nicks.remove(nick)
+                del self.maker_sessions[nick]
+                continue
             podle_revealed = True
 
         timeout = self.config.maker_timeout_sec
@@ -940,6 +1012,12 @@ class CoinJoinSession:
                         del self.maker_sessions[nick]
                         continue
 
+                    if self._declares_wallet_input(session.utxos):
+                        logger.warning(f"Dropping maker {nick}: declared an input of our wallet")
+                        failed_makers.append(nick)
+                        del self.maker_sessions[nick]
+                        continue
+
                     # Reference-taker parity: the maker must fund its CoinJoin
                     # output and still leave a non-dust change output. Otherwise
                     # the tx build fails (negative change) or the maker's change
@@ -988,6 +1066,14 @@ class CoinJoinSession:
                         del self.maker_sessions[nick]
                         continue
 
+                    if cj_addr.lower() == change_addr.lower():
+                        logger.warning(
+                            f"Dropping maker {nick}: change address equals CoinJoin address"
+                        )
+                        failed_makers.append(nick)
+                        del self.maker_sessions[nick]
+                        continue
+
                     session.cj_address = cj_addr
                     session.change_address = change_addr
                     session.auth_pubkey = auth_pub  # Store for later verification
@@ -1023,6 +1109,7 @@ class CoinJoinSession:
                 failed_makers=failed_makers,
                 unavailable_makers=unavailable_makers,
                 over_budget_makers=over_budget_makers,
+                unroutable_makers=unroutable_makers,
                 podle_revealed=podle_revealed,
             )
 
@@ -1031,8 +1118,84 @@ class CoinJoinSession:
             failed_makers=failed_makers,
             unavailable_makers=unavailable_makers,
             over_budget_makers=over_budget_makers,
+            unroutable_makers=unroutable_makers,
             podle_revealed=podle_revealed,
         )
+
+    def _drop_makers_without_neutrino_compat(self, nicks: list[str]) -> list[str]:
+        """Remove sessions whose ``!pubkey`` lacked ``neutrino_compat``; return their nicks."""
+        dropped: list[str] = []
+        for nick in nicks:
+            if self.maker_sessions[nick].supports_neutrino_compat:
+                continue
+            logger.error(
+                f"Incompatible maker {nick}: taker uses Neutrino backend but maker "
+                f"doesn't support neutrino_compat. Taker cannot verify maker's UTXOs "
+                f"without extended metadata (scriptpubkey + blockheight)."
+            )
+            dropped.append(nick)
+            del self.maker_sessions[nick]
+        return dropped
+
+    async def _send_auth(self, nick: str, session: MakerSession, encrypted: str) -> bool:
+        """Send ``!auth`` on the session's pinned channel.
+
+        Returns False, without sending, when a key-only session pinned to its
+        direct connection has lost it: a forced direct channel raises rather
+        than falling back to a directory, and that only costs this maker.
+        Other send errors propagate.
+        """
+        try:
+            await self.directory_client.send_privmsg(
+                nick,
+                "auth",
+                encrypted,
+                log_routing=True,
+                force_channel=session.comm_channel,
+            )
+        except RuntimeError as e:
+            if session.pubkey_extended or session.comm_channel != "direct":
+                raise
+            logger.warning(f"Skipping maker {nick} for this round: direct send failed ({e})")
+            return False
+        return True
+
+    async def _route_bare_pubkey_sessions(self, nicks: list[str]) -> list[str]:
+        """Apply ``bare_pubkey_policy`` to sessions with a key-only ``!pubkey``.
+
+        Under DIRECT, sessions that obtain a verified direct connection are
+        pinned to it, so ``!auth`` and later messages never fall back to a
+        directory. Every other key-only session (all of them under REJECT) is
+        removed from ``maker_sessions``. Returns the removed nicks.
+        """
+        policy = self.config.bare_pubkey_policy
+        bare = [nick for nick in nicks if not self.maker_sessions[nick].pubkey_extended]
+        if not bare or policy == BarePubkeyPolicy.ALLOW:
+            return []
+
+        routable: set[str] = set()
+        if policy == BarePubkeyPolicy.DIRECT:
+            timeout = float(self.config.maker_timeout_sec)
+            verified = await asyncio.gather(
+                *(self.directory_client.connect_verified_direct(n, timeout) for n in bare)
+            )
+            routable = {nick for nick, ok in zip(bare, verified, strict=True) if ok}
+
+        removed: list[str] = []
+        for nick in bare:
+            if nick in routable:
+                self.maker_sessions[nick].comm_channel = "direct"
+                logger.info(f"Maker {nick} sent a key-only !pubkey; authenticating directly")
+                continue
+            reason = (
+                "bare_pubkey_policy=reject"
+                if policy == BarePubkeyPolicy.REJECT
+                else "no verified direct connection"
+            )
+            logger.warning(f"Skipping maker {nick} for this round: key-only !pubkey and {reason}")
+            removed.append(nick)
+            del self.maker_sessions[nick]
+        return removed
 
     def _sweep_over_budget_makers(self) -> list[str]:
         """Return makers to drop, heaviest input set first, so the sweep budget fits.
@@ -1180,6 +1343,19 @@ class CoinJoinSession:
             except (ValueError, KeyError):
                 continue
         return result
+
+    def _declares_wallet_input(self, utxos: list[dict[str, Any]]) -> bool:
+        # Check beyond preselection so a maker cannot leave an unselected wallet
+        # input unsigned. Outpoints also cover verified inputs without an address.
+        owned = {
+            (utxo.txid.lower(), utxo.vout)
+            for mixdepth_utxos in self.wallet.utxo_cache.values()
+            for utxo in mixdepth_utxos
+        }
+        return any(
+            u.get("address") in self.wallet.address_cache or (u["txid"].lower(), u["vout"]) in owned
+            for u in utxos
+        )
 
     def _is_usable_maker_address(self, address: str) -> bool:
         network = (self.config.bitcoin_network or self.config.network).value
@@ -1445,7 +1621,9 @@ class CoinJoinSession:
                     )
                     # Skip inputs locked by another in-flight round; our own
                     # already-reserved preselected UTXOs are force-included.
-                    locked_inputs = self.wallet.get_locked_input_outpoints()
+                    locked_inputs = (
+                        self.wallet.get_locked_input_outpoints() | self.rejected_input_outpoints
+                    )
                     selected_utxos = self.wallet.select_utxos(
                         mixdepth,
                         required,
@@ -1453,6 +1631,27 @@ class CoinJoinSession:
                         include_utxos=self.preselected_utxos,  # Include pre-selected (PoDLE UTXO)
                         exclude=locked_inputs,
                     )
+
+                    while not await self.verify_own_inputs(selected_utxos):
+                        # Already-committed inputs cannot be silently replaced.
+                        # Retry only when an additional funding candidate was rejected.
+                        if (
+                            any(
+                                (u.txid, u.vout) in self.rejected_input_outpoints
+                                for u in self.preselected_utxos
+                            )
+                            or not self.rejected_input_outpoints - locked_inputs
+                        ):
+                            return False
+                        locked_inputs |= self.rejected_input_outpoints
+                        selected_utxos = self.wallet.select_utxos(
+                            mixdepth,
+                            required,
+                            self.config.taker_utxo_age,
+                            include_utxos=self.preselected_utxos,
+                            exclude=locked_inputs,
+                        )
+                    self.last_failure_reason = None
 
             if not selected_utxos:
                 logger.error("Failed to select enough UTXOs")

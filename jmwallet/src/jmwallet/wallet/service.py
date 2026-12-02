@@ -39,10 +39,16 @@ from jmwallet.wallet.utxo_metadata import (
 # address that is neither used nor already reserved.
 MAX_ADDRESS_ALLOCATION_CANDIDATES = 10_000
 
+
+class InputVerificationUnavailableError(Exception):
+    """The backend could not establish whether selected wallet inputs are usable."""
+
+
 # Re-export constants so external code importing from service.py still works
 __all__ = [
     "DEFAULT_SCAN_RANGE",
     "FIDELITY_BOND_BRANCH",
+    "InputVerificationUnavailableError",
     "MAX_ADDRESS_ALLOCATION_CANDIDATES",
     "WalletService",
 ]
@@ -661,9 +667,9 @@ class WalletService(
         """Get balance available to automatic CoinJoin input selection.
 
         This is the capacity counterpart to :meth:`select_utxos`: fidelity
-        bonds, frozen coins, immature coins, and excluded in-flight inputs do
-        not contribute. The md0 privacy restriction uses the same effective
-        capacity as selection.
+        bonds, frozen coins, immature (immat) coins, and excluded in-flight
+        inputs do not contribute. The md0 privacy restriction uses the same
+        effective capacity as selection.
 
         For mixdepth 0 (when ``restrict_md0`` is True), UTXOs outside the
         supplied maker-rotation lineage are restricted to a single UTXO to
@@ -757,6 +763,57 @@ class WalletService(
         if mixdepth not in self.utxo_cache:
             await self.sync_mixdepth(mixdepth)
         return self.utxo_cache.get(mixdepth, [])
+
+    async def verify_coinjoin_inputs(
+        self, utxos: Sequence[UTXOInfo], min_confirmations: int
+    ) -> set[tuple[str, int]]:
+        """Return inputs unusable for this attempt, without changing durable wallet state.
+
+        Neutrino's list endpoint is only a discovery cache. Before consuming a
+        commitment or disclosing inputs, verify the chosen outpoints individually.
+        A negative lookup is range-limited, so it must not mark a coin permanently
+        spent. An unavailable lookup aborts the action instead of authorizing it.
+        Full-node discovery and its existing validation paths are unchanged.
+        """
+        if self.backend.requires_neutrino_metadata() is not True:
+            return set()
+
+        rejected: set[tuple[str, int]] = set()
+        for utxo in utxos:
+            if not utxo.scriptpubkey or utxo.height is None:
+                raise InputVerificationUnavailableError("Selected input is missing chain metadata")
+            try:
+                result = await self.backend.verify_wallet_utxo_with_metadata(
+                    txid=utxo.txid,
+                    vout=utxo.vout,
+                    scriptpubkey=utxo.scriptpubkey,
+                    blockheight=utxo.height,
+                )
+            except Exception as exc:
+                raise InputVerificationUnavailableError(
+                    "Could not verify selected wallet inputs"
+                ) from exc
+            if result.unavailable:
+                logger.bind(sensitive=True).warning(
+                    "Wallet input verification unavailable for {}: {}", utxo.outpoint, result.error
+                )
+                raise InputVerificationUnavailableError(
+                    "Selected wallet input verification is temporarily unavailable"
+                )
+            if (
+                not result.valid
+                or result.confirmations < min_confirmations
+                or result.value != utxo.value
+            ):
+                rejected.add((utxo.txid, utxo.vout))
+                logger.bind(sensitive=True).warning(
+                    "Rejecting selected wallet input {}: {}", utxo.outpoint, result.error
+                )
+                continue
+            utxo.confirmations = result.confirmations
+            if result.block_height is not None:
+                utxo.height = result.block_height
+        return rejected
 
     def find_utxo_by_address(self, address: str) -> UTXOInfo | None:
         """
@@ -1045,22 +1102,34 @@ class WalletService(
             self.issued_receive_addresses.add(address)
             self.reserved_address_labels[address] = label or ""
 
-    def unreserve_address(self, address: str) -> bool:
+    def unreserve_address(self, address: str, expected_label: str | None = None) -> bool:
         """Remove a reservation so the address may be reissued.
 
         Note: an address that has real on-chain history is still never
         reissued (the pickers also consult ``addresses_with_history``); this
         only clears the "set aside" marker and its label.
+
+        With ``expected_label``, nothing changes (and ``False`` is returned)
+        unless the address is still reserved under exactly that label. The
+        durable store makes this check atomically across wallet processes.
         """
         with self._address_allocation_lock:
-            changed = (
-                address in self.reserved_addresses
-                or address in self.issued_receive_addresses
-                or address in self.reserved_address_labels
-            )
             store = self.metadata_store
-            if store is not None and store.unreserve_address(address):
-                changed = True
+            if expected_label is not None:
+                if store is not None:
+                    changed = store.unreserve_address(address, expected_label)
+                else:
+                    changed = self.reserved_address_labels.get(address) == expected_label
+                if not changed:
+                    return False
+            else:
+                changed = (
+                    address in self.reserved_addresses
+                    or address in self.issued_receive_addresses
+                    or address in self.reserved_address_labels
+                )
+                if store is not None and store.unreserve_address(address):
+                    changed = True
 
             # Update memory only after the durable state change succeeds.
             self.reserved_addresses.discard(address)
@@ -1111,9 +1180,10 @@ class WalletService(
           merely *discovered late* (e.g. by a background rescan), because we
           would not have seen its address funded before.
         * Its address is NOT in ``prior_funded_addresses`` -- the address held
-          no UTXO at the start of this sync, i.e. it was emptied before this
-          arrival. If the address still holds funds the privacy-correct action
-          is to fully spend them together, so those are left untouched. This is
+          no UTXO at the start of this sync (coins still frozen by this defense
+          don't count), i.e. it was emptied before this arrival. If the address
+          still holds funds the privacy-correct action is to fully spend them
+          together, so those are left untouched. This is
           the key difference from legacy joinmarket-clientserver, which froze
           reuse on any used address.
         * It passes the value filter: ``max_sats_freeze_reuse == -1`` freezes

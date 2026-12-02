@@ -1,9 +1,11 @@
 """
 Interactive UTXO selector TUI.
 
-Shows every UTXO in the wallet grouped by mixdepth (same layout as the
-freeze manager) so the user can compare coins across the whole wallet
-before picking which one(s) to spend.
+Shows every UTXO in the wallet grouped by mixdepth and branch (fidelity
+bonds first, then external, then internal addresses — the extended view's
+section order) so the user can compare coins across the whole wallet before
+picking which one(s) to spend. Groups are introduced by labelled separator
+lines.
 
 A spend can only draw from a single mixdepth, so the selector pins the
 source mixdepth to the first selected UTXO: while anything is selected,
@@ -18,16 +20,36 @@ from __future__ import annotations
 import curses
 import sys
 from collections.abc import Callable
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from jmwallet.utxo_tui import (
+    _draw_footer,
+    _draw_frame_filler,
+    _draw_hrule,
+    _header_line,
+    _is_address_reused,
+    _minimum_table_width,
+    _table_columns,
+    _table_sep_width,
+    _utxo_state_col,
+    _wrap_footer_fields,
     adjust_scroll,
+    align_control_columns,
     build_display_items,
+    draw_resize_prompt,
+    draw_status_block,
+    format_utxo_line,
+    group_separator_parts,
+    maker_bot_status,
     seek_selectable,
-    utxo_sort_key,
+    show_help_overlay,
+    status_header_lines,
+    utxo_cursor_description,
+    utxo_display_sort_key,
+    utxo_status_text,
+    wrap_status_text,
 )
-from jmwallet.wallet.utxo_metadata import AUTO_FREEZE_REUSE_LABEL
+from jmwallet.wallet.rows import SELECTOR_STATE_TOKENS
 
 if TYPE_CHECKING:
     from jmwallet.wallet.models import UTXOInfo
@@ -35,151 +57,14 @@ if TYPE_CHECKING:
 
 _CONTROLS_HINT = (
     "Space/Tab: toggle | j/k: navigate | s: select mixdepth | "
-    "d: deselect all | Enter: confirm | q/Esc: cancel"
+    "d: deselect all | Enter: confirm | ?: help | q/Esc: cancel"
 )
 
-
-def _clip(text: str, width: int) -> str:
-    """Clip a display field explicitly, rather than silently losing its suffix."""
-    return text if len(text) <= width else text[: max(0, width - 3)] + "." * min(3, width)
-
-
-def _table_columns(width: int, utxos: list[UTXOInfo]) -> list[tuple[str, int]]:
-    """Reserve numeric widths and warning space before expanding the address column."""
-    columns = [
-        ("Sel", 3),
-        ("MD", max(2, max((len(f"m{u.mixdepth}") for u in utxos), default=0))),
-        ("Amount (sats)", max(13, max((len(f"{u.value:,}") for u in utxos), default=0))),
-        ("Outpoint", max(15, max((len(f"{u.txid[:8]}...:{u.vout}") for u in utxos), default=0))),
-        ("Label", 10),
-        ("State", 9),
-    ]
-    full_columns = columns[:2] + [
-        ("Address", 12),
-        ("Amount", max(15, max((len(f"{u.value:,} sats") for u in utxos), default=0))),
-    ]
-    full_columns += [
-        ("Confs", max(8, max((len(f"{u.confirmations:,}") for u in utxos), default=0)))
-    ]
-    full_columns += [columns[3], ("Label", 11), columns[5]]
-    extra = width - _minimum_table_width(full_columns)
-    if extra >= 0:
-        full_columns[2] = ("Address", 12 + extra)
-        return full_columns
-    return columns
-
-
-def _minimum_table_width(columns: list[tuple[str, int]]) -> int:
-    # Indent, outer borders, RU! suffix and an unused rightmost terminal cell.
-    return sum(size for _, size in columns) + 3 * (len(columns) - 1) + 11
-
-
-def _format_cells(values: dict[str, str], columns: list[tuple[str, int]]) -> str:
-    return " | ".join(
-        f"{_clip(values[name], size):>{size}}"
-        if name in {"MD", "Amount", "Amount (sats)", "Confs"}
-        else f"{_clip(values[name], size):<{size}}"
-        for name, size in columns
-    )
-
-
-def format_utxo_line(
-    utxo: UTXOInfo,
-    max_width: int = 120,
-    prev_address: str = "",
-    excluded_outpoints: set[tuple[str, int]] | None = None,
-    term_width: int = 120,
-    *,
-    allowed_mixdepth: int | None = None,
-    min_confirmations: int = 0,
-    columns: list[tuple[str, int]] | None = None,
-    allow_fidelity_bonds: bool = True,
-) -> str:
-    """Format a single UTXO row with separate Label and State columns."""
-    columns = columns or _table_columns(term_width, [utxo])
-    addr_col_width = dict(columns).get("Address", 12)
-
-    # All addresses use the calculated column width.
-    if utxo.address == prev_address:
-        addr_str = "..."
-    else:
-        if len(utxo.address) > addr_col_width:
-            # Middle-ellipsis: show start...end
-            prefix_len = (addr_col_width - 3) // 2
-            suffix_len = addr_col_width - 3 - prefix_len
-            addr_str = utxo.address[:prefix_len] + "..." + utxo.address[-suffix_len:]
-        else:
-            addr_str = utxo.address
-
-    # Label column: FB status for fidelity bonds; remap "non-cj-change" to the
-    # shorter "reg-change" so it fits the 11-char column.
-    if utxo.is_fidelity_bond:
-        label_col = "FB-active" if utxo.is_locked else "FB-expired"
-    else:
-        label_col = "reg-change" if utxo.label == "non-cj-change" else (utxo.label or "")
-
-    values = {
-        "MD": f"m{utxo.mixdepth}",
-        "Address": addr_str,
-        "Amount": f"{utxo.value:,} sats",
-        "Amount (sats)": f"{utxo.value:,}",
-        "Confs": f"{utxo.confirmations:,}",
-        "Outpoint": f"{utxo.txid[:8]}...:{utxo.vout}",
-        "Label": label_col,
-        "State": _utxo_state_col(
-            utxo,
-            excluded_outpoints,
-            allowed_mixdepth,
-            min_confirmations,
-            allow_fidelity_bonds=allow_fidelity_bonds,
-        ),
-    }
-    return _clip(
-        _format_cells(values, [(name, size) for name, size in columns if name != "Sel"]) + " |",
-        max_width,
-    )
-
-
-def _utxo_state_col(
-    utxo: UTXOInfo,
-    excluded_outpoints: set[tuple[str, int]] | None = None,
-    allowed_mixdepth: int | None = None,
-    min_confirmations: int = 0,
-    *,
-    allow_fidelity_bonds: bool = True,
-) -> str:
-    """Return the State-column value for a UTXO (also used in the footer).
-
-    Priority order: in-use (CoinJoin active) overrides everything, then frozen
-    (user locked), then locked (FB timelock active), then ``no-cj`` for any
-    remaining fidelity bond when the caller disallows bonds (CoinJoin
-    context), then session restrictions.
-    """
-    if excluded_outpoints and (utxo.txid, utxo.vout) in excluded_outpoints:
-        return "in-use"
-    if utxo.frozen:
-        return "frozen"
-    if utxo.is_fidelity_bond and utxo.is_locked:
-        return "locked"
-    if utxo.is_fidelity_bond and not allow_fidelity_bonds:
-        return "no-cj"
-    if utxo.confirmations < min_confirmations:
-        return "immature"
-    if allowed_mixdepth is not None and utxo.mixdepth != allowed_mixdepth:
-        return "other-md"
-    return "spendable"
-
-
-def _is_address_reused(
-    utxo: UTXOInfo,
-    address_utxo_counts: dict[str, int],
-) -> bool:
-    """Whether a UTXO shares its address with other UTXOs (reduces privacy).
-
-    Reuse is detected the same way for the table's RU! indicator and the
-    footer's RU explanation.
-    """
-    return address_utxo_counts.get(utxo.address, 0) > 1 or utxo.label == AUTO_FREEZE_REUSE_LABEL
+# States that may ever be selected in a session. ``unconf`` is selectable
+# only because direct sends run with min_confirmations == 0 (CoinJoins
+# route 0-conf coins to ``immat`` instead); ``pend`` is catalog-only
+# until the pending wiring lands and must never appear here.
+_SELECTABLE_STATES: frozenset[str] = frozenset({"spend", "unconf"})
 
 
 def _is_base_selectable(
@@ -206,29 +91,50 @@ def _is_base_selectable(
             min_confirmations,
             allow_fidelity_bonds=allow_fidelity_bonds,
         )
-        == "spendable"
+        in _SELECTABLE_STATES
     )
 
 
-def _draw_header(stdscr: curses.window, width: int, columns: list[tuple[str, int]]) -> str:
-    """Draw the title bar and the table header, returning the header line.
+_HELP_TITLE = " — UTXO Selector Help Screen —"
 
-    The returned header line is used to size the row separators and the
-    footer separators.
+
+def _draw_header(
+    stdscr: curses.window,
+    width: int,
+    columns: list[tuple[str, int]],
+    status_lines: list[str],
+) -> str:
+    """Draw the title bar, status block and table header.
+
+    The status block sits between the title rule and the header top edge
+    (whiptail ``menu_header`` style: wallet name, fingerprint, maker bot
+    status). ``status_lines`` is the prebuilt 1- or 2-line cascade from
+    :func:`status_header_lines`; the returned header line is used to size
+    the row separators and the footer separators.
     """
     header = " — UTXO Selector —"
     stdscr.attron(curses.color_pair(3) | curses.A_BOLD)
     stdscr.addstr(1, 0, header.center(width)[:width])
     stdscr.attroff(curses.color_pair(3) | curses.A_BOLD)
 
-    header_line = "  | " + " | ".join(f"{name:^{size}}" for name, size in columns) + " |"
-    stdscr.addstr(3, 0, header_line[: width - 1])
-    header_sep_width = min(len(header_line) - 2, width - 3)
-    stdscr.addstr(4, 2, "|", curses.A_NORMAL)
-    stdscr.addstr(4, 3, "-" * (header_sep_width - 2), curses.color_pair(3))
-    right_pos = 3 + header_sep_width - 2
-    if right_pos < width - 1:
-        stdscr.addstr(4, right_pos, "|", curses.A_NORMAL)
+    header_line = _header_line(columns)
+    # Geometry: rule(2), status rows(3..2+R), block bottom rule(3+R),
+    # header(4+R), header bottom rule(5+R), list from 6+R.
+    header_row = 4 + len(status_lines)
+    stdscr.addstr(header_row, 0, header_line[:width])
+    if "RU!" in header_line:
+        # Overdraw the flush RU! header cell in the warning color.
+        ru_col = header_line.index("RU!")
+        stdscr.attron(curses.color_pair(4) | curses.A_BOLD)
+        stdscr.addstr(header_row, ru_col, "RU!")
+        stdscr.attroff(curses.color_pair(4) | curses.A_BOLD)
+    header_sep_width = min(len(header_line) - 1, width - 1)
+    # The box's top edge: a rule between the title and the status block.
+    _draw_hrule(stdscr, 2, header_sep_width)
+    status_block_end = draw_status_block(stdscr, 3, status_lines, header_sep_width)
+    # The header's own top edge below the status block.
+    _draw_hrule(stdscr, 3 + status_block_end, header_sep_width)
+    _draw_hrule(stdscr, header_row + 1, header_sep_width)
     return header_line
 
 
@@ -251,7 +157,6 @@ def _draw_utxo_rows(
     allow_fidelity_bonds: bool = True,
 ) -> None:
     """Draw the visible UTXO rows with separators, marks and colors."""
-    prev_address = ""
     for i, item in enumerate(display_items):
         if i < scroll_offset or i >= scroll_offset + list_height:
             continue
@@ -259,12 +164,40 @@ def _draw_utxo_rows(
         display_row = list_start + (i - scroll_offset)
 
         if item is None:
-            stdscr.addstr(display_row, 2, "|", curses.A_NORMAL)
-            stdscr.addstr(
-                display_row, 3, "-" * (sep_width - 2), curses.color_pair(3) | curses.A_DIM
-            )
-            stdscr.addstr(display_row, sep_width + 1, "|", curses.A_NORMAL)
-            prev_address = ""
+            stdscr.addstr(display_row, 0, "|", curses.A_NORMAL)
+            inner_width = sep_width - 1
+            if i + 1 < len(display_items) and display_items[i + 1] is None:
+                # Blank border-only row above a mixdepth title.
+                pass
+            else:
+                parts = group_separator_parts(display_items, i)
+                if parts is not None:
+                    md_part, dash_sep, branch_part, full_title = parts
+                    col = 2
+                    if not full_title:
+                        # Second/third branch of this mixdepth: dashes strike
+                        # out only the "Mixdepth N" part; the em dash and the
+                        # branch name keep their place and color, flush with
+                        # the full title above.
+                        stdscr.addstr(display_row, col, "-" * len(md_part), curses.A_NORMAL)
+                        col += len(md_part)
+                    else:
+                        # Same colors as the extended view: "Mixdepth N" bold
+                        # cyan, em dash and branch name plain cyan; the dashes
+                        # stay white.
+                        stdscr.addstr(
+                            display_row, col, md_part, curses.color_pair(3) | curses.A_BOLD
+                        )
+                        col += len(md_part)
+                    stdscr.addstr(display_row, col, dash_sep, curses.color_pair(3))
+                    col += len(dash_sep)
+                    if col + len(branch_part) + 1 <= sep_width - 1:
+                        stdscr.addstr(display_row, col, f"{branch_part} ", curses.color_pair(3))
+                        col += len(branch_part) + 1
+                    stdscr.addstr(display_row, col, "-" * (sep_width - 1 - col), curses.A_NORMAL)
+                else:
+                    stdscr.addstr(display_row, 1, "-" * inner_width, curses.A_NORMAL)
+            stdscr.addstr(display_row, sep_width, "|", curses.A_NORMAL)
             continue
 
         is_selected = i in selected
@@ -279,15 +212,14 @@ def _draw_utxo_rows(
         line = f"| {mark} | " + format_utxo_line(
             item,
             width,
-            prev_address,
             excluded_outpoints,
             width,
             columns=columns,
             allowed_mixdepth=pinned,
             min_confirmations=min_confirmations,
             allow_fidelity_bonds=allow_fidelity_bonds,
+            reused=_is_address_reused(item, address_utxo_counts),
         )
-        prev_address = item.address
 
         # Apply colors
         if is_cursor:
@@ -311,14 +243,15 @@ def _draw_utxo_rows(
         else:
             attr = curses.A_NORMAL
 
-        stdscr.addstr(display_row, 2, "|", curses.A_NORMAL)
-        stdscr.addstr(display_row, 3, line[1:-1], attr)
-        right_border_pos = len(line) + 1
-        stdscr.addstr(display_row, right_border_pos, "|", curses.A_NORMAL)
+        stdscr.addstr(display_row, 0, "|", curses.A_NORMAL)
+        stdscr.addstr(display_row, 1, line[1:-1], attr)
+        stdscr.addstr(display_row, len(line) - 1, "|", curses.A_NORMAL)
         if _is_address_reused(item, address_utxo_counts):
-            stdscr.addstr(
-                display_row, right_border_pos + 1, " RU!", curses.color_pair(4) | curses.A_BOLD
-            )
+            # Overdraw the flush RU! cell (inside the border) in red bold.
+            ru_col = len(line) - 4
+            stdscr.attron(curses.color_pair(4) | curses.A_BOLD)
+            stdscr.addstr(display_row, ru_col, "RU!")
+            stdscr.attroff(curses.color_pair(4) | curses.A_BOLD)
 
 
 def _build_footer_lines(
@@ -334,12 +267,14 @@ def _build_footer_lines(
     address_utxo_counts: dict[str, int],
     min_confirmations: int = 0,
     allow_fidelity_bonds: bool = True,
+    notice: str = "",
 ) -> tuple[str, str, str, str]:
     """Build the footer text lines, returning (line1, line2, line4, ru_note).
 
     ``line1`` is the selection summary, ``line2`` the (optional) pinned source
     mixdepth, ``line4`` the cursor status with the State column first and
-    ``ru_note`` an optional address-reuse warning.
+    ``ru_note`` an optional address-reuse warning. A transient ``notice``
+    (feedback for a blocked action) takes precedence over the reuse warning.
     """
     selected_utxos = [display_items[i] for i in selected]
     total_selected = sum(u.value for u in selected_utxos if u is not None)
@@ -372,24 +307,7 @@ def _build_footer_lines(
     footer_line4 = ""
     ru_note = ""
     if cursor_item is not None:
-        if cursor_item.is_fidelity_bond:
-            if cursor_item.is_locked:
-                footer_line4 = (
-                    f"Active Fidelity Bond: Locked and not spendable until "
-                    f"{datetime.fromtimestamp(cursor_item.locktime, UTC).strftime('%Y-%m-%d')} UTC!"
-                )
-            else:
-                footer_line4 = "Expired Fidelity Bond"
-        elif cursor_item.label == "cj-change":
-            footer_line4 = "Change output from a CoinJoin (deanonymising, keep separate)"
-        elif cursor_item.label == "cj-out":
-            footer_line4 = "CoinJoin output (mixed funds)"
-        elif cursor_item.label in ("reg-change", "non-cj-change"):
-            footer_line4 = "Regular change (not from CoinJoin)"
-        elif cursor_item.label == "deposit":
-            footer_line4 = "Address with funds from internal or external sources"
-        elif cursor_item.label:
-            footer_line4 = f"Label: {cursor_item.label}"
+        footer_line4 = utxo_cursor_description(cursor_item)
 
         # Keep the state and restriction visible even when a long label is clipped.
         state_col = _utxo_state_col(
@@ -399,81 +317,77 @@ def _build_footer_lines(
             min_confirmations,
             allow_fidelity_bonds=allow_fidelity_bonds,
         )
-        state_text = f"State: {state_col}"
-        if state_col == "immature":
-            state_text += f" (requires {min_confirmations} confirmations)"
-        elif state_col == "other-md":
-            state_text += f" (source is m{pinned})"
+        # Shared payload: line 1 is the outpoint (wrapped only when it is
+        # too wide for the box); the explanation line below carries the
+        # cursor description plus the WHY behind a non-selectable state.
+        extra: list[str] = []
+        if state_col == "immat":
+            extra.append(f"requires {min_confirmations} confirmations")
+        elif state_col == "oth-md":
+            extra.append(f"source is m{pinned}")
         elif state_col == "no-cj":
-            state_text += (
-                " (fidelity bonds cannot be used in CoinJoins; "
-                "redeem with jm-wallet send --select-utxos)"
+            extra.append(
+                "fidelity bonds cannot be used in CoinJoins; "
+                "redeem with jm-wallet send --select-utxos"
             )
-        if footer_line4:
-            footer_line4 = f"{state_text} | {footer_line4}"
-        else:
-            footer_line4 = state_text
+        footer_line4 = utxo_status_text(cursor_item, extra)
         # RU note for address reuse (same logic as the table's RU! indicator).
         is_reused = _is_address_reused(cursor_item, address_utxo_counts)
         if is_reused:
             ru_note = "RU! Warning: Address reuse reduces privacy"
 
+    if notice:
+        ru_note = notice
+
     return footer_line1, footer_line2, footer_line4, ru_note
 
 
-def _wrap_footer_fields(text: str, width: int) -> list[str]:
-    """Wrap between fields so amounts and their units always stay together."""
-    lines: list[str] = []
-    current = ""
-    for field in text.split(" | "):
-        candidate = f"{current} | {field}" if current else field
-        if len(candidate) > width and current:
-            lines.append(current)
-            current = field
-        else:
-            current = candidate
-    lines.append(current)
-    return lines
-
-
 def _footer_rows(
-    width: int,
+    sep_width: int,
     footer_line1: str,
     footer_line2: str,
     footer_line4: str,
     ru_note: str,
 ) -> list[tuple[str, int]]:
-    """Lay out the footer before reserving space for the scrollable coin rows."""
-    content_width = max(1, width - 3)
-    separator = ("-" * content_width, curses.A_NORMAL)
-    rows = [separator, ("Selection Details", curses.A_BOLD)]
+    """Lay out the footer before reserving space for the scrollable coin rows.
+
+    ``sep_width`` is the table's separator span
+    (:func:`jmwallet.utxo_tui._table_sep_width`): the footer box spans the
+    table's full width -- framed separators and framed text rows, borders
+    at columns 0 and ``sep_width``.
+    """
+    content_width = max(1, sep_width - 4)
+    separator = ("|" + "-" * (sep_width - 1) + "|", curses.A_NORMAL)
+    title_attr = curses.color_pair(3) | curses.A_BOLD
+    # The first separator closes the table's bottom edge (the frame filler
+    # keeps the border columns connected above it).
+    rows = [separator, ("Selection Details", title_attr)]
     rows.extend((line, curses.A_BOLD) for line in _wrap_footer_fields(footer_line1, content_width))
     rows.append((footer_line2, curses.A_BOLD))
-    rows.extend([separator, ("UTXO Status", curses.A_BOLD)])
-    rows.append((_clip(footer_line4, content_width), curses.A_DIM))
-    # Reserve the warning row even when not reused, so moving the cursor does not resize the list.
-    rows.append((ru_note, curses.color_pair(4) | curses.A_BOLD))
-    rows.extend([separator, ("Controls", curses.A_BOLD)])
+    rows.extend([separator, ("UTXO Status", title_attr)])
+    # The status block shows exactly the cursor coin's payload -- no
+    # max-reserve padding over all coins: the padding rendered as a visible
+    # empty line whenever the cursor coin wrapped shorter than the wallet
+    # maximum (e.g. the one-column window where a 2-digit-vout outpoint
+    # tips the wrap threshold), and it flipped around on resize
+    # (user decision 2026-11-15). The footer height may breathe by one line
+    # when coins of different status heights alternate under the cursor;
+    # that cost is accepted (RU!/notice rows stay conditional, see below).
+    status_lines = wrap_status_text(footer_line4, content_width)
+    rows.extend((line, curses.A_BOLD) for line in status_lines)
+    # The note row exists only when there is something to show (RU! or a
+    # transient notice); an always-reserved empty row wasted a list line in
+    # the overwhelmingly common no-reuse case (user decision 2026-11-15).
+    if ru_note:
+        rows.append((ru_note, curses.color_pair(4) | curses.A_BOLD))
+    rows.extend([separator, ("Controls", title_attr)])
     rows.extend(
-        (line, curses.A_NORMAL) for line in _wrap_footer_fields(_CONTROLS_HINT, content_width)
+        (line, curses.A_NORMAL) for line in align_control_columns(_CONTROLS_HINT, content_width)
     )
-    rows.append(("", curses.A_NORMAL))
+    # The closing separator is the box's bottom edge; the render loop keeps
+    # the terminal's last row empty below it (a one-cell black frame).
+    rows.append(separator)
     return rows
-
-
-def _draw_footer(stdscr: curses.window, start: int, rows: list[tuple[str, int]]) -> None:
-    """Draw precomputed footer rows without truncating selection amounts."""
-    for offset, (line, attr) in enumerate(rows):
-        stdscr.addstr(start + offset, 2, line, attr)
-
-
-def _draw_resize_prompt(stdscr: curses.window, width: int) -> None:
-    try:
-        stdscr.addstr(0, 0, "Terminal too small. Please resize. q/Esc: cancel"[: max(1, width - 1)])
-    except curses.error:
-        # Curses can report ERR after successfully writing the bottom-right cell (1x1).
-        pass
-    stdscr.refresh()
 
 
 def _run_selector(
@@ -484,6 +398,8 @@ def _run_selector(
     min_confirmations: int,
     excluded_outpoints: set[tuple[str, int]],
     allow_fidelity_bonds: bool = True,
+    wallet_name: str = "",
+    wallet_fingerprint: str = "",
 ) -> list[UTXOInfo]:
     """Run the curses-based UTXO selector.
 
@@ -497,6 +413,8 @@ def _run_selector(
             with a ``[-]`` mark; unavailable for selection
         allow_fidelity_bonds: When ``False`` (CoinJoin context) expired bonds
             are shown as State ``no-cj`` and cannot be selected
+        wallet_name: Wallet file name shown in the status block header
+        wallet_fingerprint: Wallet fingerprint shown in the status block header
 
     Returns:
         List of selected UTXOs
@@ -514,6 +432,8 @@ def _run_selector(
 
     selected: set[int] = set()
     scroll_offset = 0
+    # Transient footer notice, shown for one render cycle after a blocked action.
+    notice = ""
 
     # Pre-compute which rows can ever be selected in this session.
     base_selectable: set[int] = {
@@ -562,8 +482,18 @@ def _run_selector(
 
         pinned = pinned_mixdepth()
         columns = _table_columns(width, utxos)
+        # Status block above the column titles (whiptail menu_header style).
+        # The maker status is process-derived (start-path independent).
+        sep_width = _table_sep_width(columns)
+        status_lines = status_header_lines(
+            sep_width,
+            wallet_name or "(no file)",
+            wallet_fingerprint,
+            maker_bot_status(),
+        )
+        status_count = len(status_lines)
         footer = _footer_rows(
-            width,
+            _table_sep_width(columns),
             *_build_footer_lines(
                 display_items,
                 selected,
@@ -577,19 +507,64 @@ def _run_selector(
                 address_utxo_counts,
                 min_confirmations,
                 allow_fidelity_bonds,
+                notice=notice,
             ),
         )
-        list_start = 5
-        list_height = height - list_start - len(footer)
-        if list_height < 1 or width < max(80, _minimum_table_width(columns)):
-            _draw_resize_prompt(stdscr, width)
+        list_start = 6 + status_count
+        # Full layout widens the address column to fill the terminal exactly
+        # (right border in the last usable column); the compact layout stays
+        # at its own table width, so every border reads from the columns.
+        # One blank row stays below the footer box (black frame at the
+        # screen's bottom edge); it shrinks the scrollable region.
+        list_height = height - list_start - len(footer) - 1
+        if width < max(80, _minimum_table_width(columns)):
+            # The table itself cannot fit: the fix is horizontal space.
+            draw_resize_prompt(stdscr, width, "width")
             if stdscr.getch() in (ord("q"), 27):
                 return []
             continue
+        if list_height < 1:
+            # Width is fine but the vertical budget (title rules, status
+            # block, footer, blank frame row) leaves no list row. First try
+            # the one-line status block before blaming the terminal height:
+            # a screen that rendered before the status block must keep
+            # rendering with it.
+            if status_count > 1:
+                retry = status_header_lines(
+                    sep_width,
+                    wallet_name or "(no file)",
+                    wallet_fingerprint,
+                    maker_bot_status(),
+                    max_lines=1,
+                )
+                retry_height = height - (6 + len(retry)) - len(footer) - 1
+                if retry_height >= 1:
+                    status_lines = retry
+                    status_count = len(retry)
+                    list_start = 6 + status_count
+                    list_height = retry_height
+                else:
+                    draw_resize_prompt(stdscr, width, "height")
+                    if stdscr.getch() in (ord("q"), 27):
+                        return []
+                    continue
+            else:
+                draw_resize_prompt(stdscr, width, "height")
+                if stdscr.getch() in (ord("q"), 27):
+                    return []
+                continue
 
-        scroll_offset = adjust_scroll(cursor_pos, scroll_offset, list_height)
+        scroll_offset = adjust_scroll(cursor_pos, scroll_offset, list_height, len(display_items))
         try:
-            header_line = _draw_header(stdscr, width, columns)
+            _draw_header(stdscr, width, columns, status_lines)
+            # The frame filler keeps the border columns connected across the
+            # spare list rows (rows drawn later win over the filler borders);
+            # the footer's own first separator row doubles as its top edge.
+            # One blank row stays below the footer box (black frame at the
+            # screen's bottom edge); it also keeps the terminal's unwritable
+            # bottom-right corner out of the box entirely.
+            footer_start = height - len(footer) - 1
+            _draw_frame_filler(stdscr, list_start, footer_start, sep_width)
             _draw_utxo_rows(
                 stdscr,
                 display_items,
@@ -599,7 +574,7 @@ def _run_selector(
                 list_height,
                 list_start,
                 width,
-                len(header_line) - 2,
+                sep_width,
                 excluded_outpoints,
                 address_utxo_counts,
                 is_selectable,
@@ -608,10 +583,12 @@ def _run_selector(
                 min_confirmations,
                 allow_fidelity_bonds,
             )
-            _draw_footer(stdscr, height - len(footer), footer)
+            _draw_footer(stdscr, footer_start, footer, sep_width)
         except curses.error:
             # Do not dispatch spend actions after an interrupted repaint.
-            _draw_resize_prompt(stdscr, width)
+            # The cause of the interruption is not diagnosable here, so the
+            # generic prompt text stays.
+            draw_resize_prompt(stdscr, width)
             if stdscr.getch() in (ord("q"), 27):
                 return []
             continue
@@ -619,6 +596,11 @@ def _run_selector(
 
         # Handle input
         key = stdscr.getch()
+        notice = ""
+
+        if key == ord("?"):
+            show_help_overlay(stdscr, SELECTOR_STATE_TOKENS, _HELP_TITLE)
+            continue
 
         if key == ord("q") or key == 27:  # q or Escape
             return []
@@ -640,6 +622,11 @@ def _run_selector(
                 selected.discard(cursor_pos)
             elif is_selectable(cursor_pos):
                 selected.add(cursor_pos)
+            elif cursor_pos in base_selectable and pinned is not None:
+                # Blocked only by the mixdepth pin: a spend can never mix
+                # coins from different mixdepths. Other restrictions are
+                # explained by the State column.
+                notice = f"Locked to source mixdepth m{pinned} — press d to deselect all"
             # Move cursor down after toggle attempt
             if cursor_pos < last:
                 cursor_pos = seek_selectable(display_items, cursor_pos + 1, 1, lambda _u: True)
@@ -686,6 +673,16 @@ def _run_selector(
             selected = set()
 
 
+def _prepare_display_items(utxos: list[UTXOInfo]) -> list[UTXOInfo | None]:
+    """Sort UTXOs in extended-view group order and add labelled separators.
+
+    Groups are (mixdepth, branch) pairs; the branch order within a mixdepth
+    follows the extended view: fidelity bonds first, then external, then
+    internal addresses.
+    """
+    return build_display_items(sorted(utxos, key=utxo_display_sort_key), branch_groups=True)
+
+
 def select_utxos_interactive(
     utxos: list[UTXOInfo],
     target_amount: int = 0,
@@ -694,10 +691,13 @@ def select_utxos_interactive(
     excluded_outpoints: set[tuple[str, int]] | None = None,
     *,
     allow_fidelity_bonds: bool = True,
+    wallet_name: str = "",
+    wallet_fingerprint: str = "",
 ) -> list[UTXOInfo]:
     """Display an interactive UTXO selector over the whole wallet.
 
-    UTXOs are grouped by mixdepth (freeze-manager layout). Selection is
+    UTXOs are grouped by mixdepth and branch in the extended view's order
+    (fidelity bonds, external, internal). Selection is
     limited to a single mixdepth: the first toggled UTXO pins the source
     mixdepth until everything is deselected again.
 
@@ -724,6 +724,10 @@ def select_utxos_interactive(
             fidelity bonds. CoinJoin callers pass ``False`` so every bond is
             shown as State ``no-cj`` with a ``[-]`` mark: bond inputs would
             be disclosed to makers and then rejected at signing.
+        wallet_name: Wallet file name shown in the status block header
+            (keyword-only); empty falls back to ``(no file)``
+        wallet_fingerprint: Wallet fingerprint shown in the status block
+            header (keyword-only)
 
     Returns:
         List of selected UTXOs (all from one mixdepth), empty if cancelled
@@ -752,9 +756,8 @@ def select_utxos_interactive(
             return utxos
         raise RuntimeError("Interactive UTXO selection requires a terminal")
 
-    # Sort UTXOs by derivation path (same order as freeze manager) and add separators
-    sorted_utxos = sorted(utxos, key=utxo_sort_key)
-    display_items = build_display_items(sorted_utxos)
+    # Extended-view group order (FB, external, internal) + labelled separators
+    display_items = _prepare_display_items(utxos)
 
     return curses.wrapper(
         _run_selector,
@@ -764,4 +767,6 @@ def select_utxos_interactive(
         min_confirmations,
         excluded_outpoints,
         allow_fidelity_bonds,
+        wallet_name,
+        wallet_fingerprint,
     )

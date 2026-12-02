@@ -16,25 +16,44 @@ from jmcore.cli_common import (
     resolve_backend_settings,
     resolve_mnemonic,
     setup_cli,
+    suspend_stderr_logging,
 )
 from loguru import logger
 
 from jmwallet.cli import app
 from jmwallet.utxo_tui import (
-    ADDRESS_COL_WIDTH as _FREEZE_ADDR_WIDTH,
-)
-from jmwallet.utxo_tui import (
+    _clip,
+    _draw_footer,
+    _draw_frame_filler,
+    _draw_hrule,
+    _header_line,
+    _is_address_reused,
+    _minimum_table_width,
+    _table_columns,
+    _table_sep_width,
     adjust_scroll,
+    align_control_columns,
     build_display_items,
-    format_address_column,
+    draw_resize_prompt,
+    draw_status_block,
+    enrich_utxo_labels,
+    format_utxo_line,
+    group_separator_parts,
+    maker_bot_status,
     seek_selectable,
-    utxo_sort_key,
+    show_help_overlay,
+    status_header_lines,
+    utxo_display_sort_key,
+    utxo_status_text,
+    wrap_status_text,
 )
+from jmwallet.wallet.rows import FREEZE_STATE_TOKENS
 
 if TYPE_CHECKING:
     import curses
 
     from jmwallet.wallet.models import UTXOInfo
+    from jmwallet.wallet.rows import StateToken
     from jmwallet.wallet.service import WalletService
 
 
@@ -94,8 +113,8 @@ def freeze(
 
     Fidelity bonds (locked or expired) can be frozen like any other UTXO:
     freezing a still-locked bond keeps it out of the sweep fallback and coin
-    control once its timelock expires. Bonds are tagged [FB-LOCKED] or
-    [FB-EXPIRED] in the list; "freeze all"/"unfreeze all" include them.
+    control once its timelock expires. Bonds are tagged fb-a/
+    fb-x in the Label column; "freeze all"/"unfreeze all" include them.
     """
     settings = setup_cli(log_level, data_dir=data_dir, config_file=config_file)
 
@@ -233,17 +252,24 @@ async def _freeze_utxos(
             for md in range(wallet.mixdepth_count):
                 all_utxos.extend(wallet.utxo_cache.get(md, []))
 
+        # Same label enrichment the selector's caller (send.py) runs:
+        # utxo_cache items carry no wallet labels, so without this the tag
+        # column stays empty for every regular UTXO.
+        enrich_utxo_labels(wallet.get_utxo_label_from_wallet, all_utxos)
+
         if not all_utxos:
             md_msg = f" in mixdepth {mixdepth_filter}" if mixdepth_filter is not None else ""
             print(f"No UTXOs found{md_msg}.")
             return
 
-        # Sort by derivation path (numeric components so indices >= 10 order
-        # correctly, matching the interactive UTXO selector).
-        all_utxos.sort(key=utxo_sort_key)
+        # Sort by display order (mixdepth, branch, then derivation path with
+        # numeric components so indices >= 10 order correctly), matching the
+        # interactive UTXO selector; branch groups stay contiguous this way.
+        all_utxos.sort(key=utxo_display_sort_key)
 
-        # Build the display list with blank-line separators between mixdepths.
-        display_items = _build_display_items(all_utxos)
+        # Build the display list grouped by mixdepth/branch with labelled
+        # separators (external/internal/bond groups).
+        display_items = build_display_items(all_utxos, branch_groups=True)
 
         # Check terminal
         if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -251,10 +277,19 @@ async def _freeze_utxos(
             _show_freeze_status(all_utxos)
             return
 
-        # Launch interactive TUI
+        # Wallet identity for the status block (whiptail menu_header style):
+        # the mnemonic file name is the wallet's user-visible name.
+        wallet_display_name = (
+            wallet.mnemonic_file.name if wallet.mnemonic_file is not None else "(no file)"
+        )
+
+        # Launch interactive TUI. Curses owns the terminal now: all log
+        # output is suspended (see suspend_stderr_logging); freeze errors
+        # are shown in the TUI's own footer note row.
         import curses
 
-        curses.wrapper(_run_freeze_tui, display_items, wallet)
+        with suspend_stderr_logging():
+            curses.wrapper(_run_freeze_tui, display_items, wallet, wallet_display_name)
 
         # Show summary after TUI exit
         frozen_count = sum(1 for u in all_utxos if u.frozen)
@@ -309,17 +344,9 @@ def _unfreeze_utxos(wallet: WalletService, utxos: list[UTXOInfo]) -> int:
     return unfrozen_count
 
 
-# Building the display list (with mixdepth separators) is shared with the
-# interactive UTXO selector; kept under the old name for local callers/tests.
+# Building the display list is shared with the interactive UTXO selector;
+# the alias is kept under the old name for tests (mixdepth-only grouping).
 _build_display_items = build_display_items
-
-
-# Column header for the freeze TUI; shared between the renderer and the
-# separator-line widths so everything stays aligned.
-_FREEZE_COL_HEADER = (
-    "  F  | MD | Address                                    "
-    "|      Amount     | Confirmations | Outpoint"
-)
 
 
 def _seek_selectable(display_items: list[UTXOInfo | None], start: int, direction: int) -> int:
@@ -331,45 +358,73 @@ def _seek_selectable(display_items: list[UTXOInfo | None], start: int, direction
     return seek_selectable(display_items, start, direction, lambda _: True)
 
 
-def _format_freeze_address(address: str, prev_address: str) -> str:
-    """Format an address for the freeze TUI address column.
+_FREEZE_CONTROLS_HINT = (
+    "Space/Tab: toggle | j/k: navigate | a: freeze all | n: unfreeze all | ?: help | q/Esc: exit"
+)
 
-    Consecutive UTXOs sharing the same address render the address only once;
-    subsequent rows show blanks so the column stays visually grouped. Long
-    fidelity-bond addresses are truncated in the middle to fit the column.
+
+def _freeze_state_col(utxo: UTXOInfo) -> StateToken:
+    """State-column value of a UTXO in the freeze manager.
+
+    The freeze manager is a SUBSET of the shared catalog
+    (:mod:`jmwallet.wallet.rows`): only ``frozn``/``lock``/``spend`` are
+    reachable here. The selection-context tokens (``in-use``, ``no-cj``,
+    ``immat``, ``oth-md``, ``unconf``, ``pend``) have no meaning in
+    this TUI -- every UTXO is toggleable and no selection session exists.
+    A frozen still-locked bond shows ``frozn`` (the user lock wins over
+    the timelock); the timelock stays visible via the ``[!]`` mark and the
+    ``fb-a`` tag.
     """
-    return format_address_column(address, prev_address)
+    if utxo.frozen:
+        return "frozn"
+    if utxo.is_fidelity_bond and utxo.is_locked:
+        return "lock"
+    return "spend"
 
 
-def _build_utxo_line(utxo: UTXOInfo, prev_address: str) -> str:
-    """Build the single-row text for a UTXO in the freeze TUI."""
-    # [!] highlights an unfrozen bond's special role: still-locked bonds are
-    # unspendable on-chain, and expired bonds are auto-selected by the sweep
-    # fallback and coin control. A frozen bond shows [F] like any frozen UTXO;
-    # regular UTXOs show [F] or [ ].
-    if utxo.is_fidelity_bond and not utxo.frozen:
-        status = "[!]"
-    elif utxo.frozen:
-        status = "[F]"
-    else:
-        status = "[ ]"
+_HELP_TITLE = " — UTXO Freeze Manager Help Screen —"
 
-    amount_str = f"{utxo.value:,} sats"
-    conf_str = f"{utxo.confirmations:>8,} conf"
-    md_str = f"m{utxo.mixdepth}"
 
-    fb_indicator = ""
-    if utxo.is_fidelity_bond:
-        fb_indicator = " [FB-LOCKED]" if utxo.is_locked else " [FB-EXPIRED]"
+def _draw_header(
+    stdscr: curses.window,
+    width: int,
+    columns: list[tuple[str, int]],
+    status_lines: list[str],
+) -> str:
+    """Draw the title bar, status block and table header.
 
-    label_str = f" ({utxo.label})" if utxo.label else ""
-    addr_str = _format_freeze_address(utxo.address, prev_address)
-    outpoint = f"{utxo.txid[:8]}...:{utxo.vout}"
+    The status block sits between the title rule and the header top edge
+    (whiptail ``menu_header`` style: wallet name, fingerprint, maker bot
+    status). ``status_lines`` is the prebuilt 1- or 2-line cascade from
+    :func:`status_header_lines`; the returned header line sizes the row
+    separators and right borders.
+    """
+    import curses
 
-    return (
-        f" {status} | {md_str:>2} | {addr_str:<{_FREEZE_ADDR_WIDTH}} | {amount_str:>15} | "
-        f"{conf_str} | {outpoint}{fb_indicator}{label_str}"
-    )
+    title = " — UTXO Freeze Manager —"
+    stdscr.attron(curses.color_pair(3) | curses.A_BOLD)
+    stdscr.addstr(1, 0, title.center(width)[:width])
+    stdscr.attroff(curses.color_pair(3) | curses.A_BOLD)
+
+    header_line = _header_line(columns)
+    # Geometry: rule(2), status rows(3..2+R), block bottom rule(3+R),
+    # header(4+R), header bottom rule(5+R), list from 6+R.
+    header_row = 4 + len(status_lines)
+    stdscr.addstr(header_row, 0, header_line[:width])
+    if "RU!" in header_line:
+        # Overdraw the flush RU! header cell in the warning color.
+        ru_col = header_line.index("RU!")
+        stdscr.attron(curses.color_pair(4) | curses.A_BOLD)
+        stdscr.addstr(header_row, ru_col, "RU!")
+        stdscr.attroff(curses.color_pair(4) | curses.A_BOLD)
+    header_sep_width = min(len(header_line) - 1, width - 1)
+    # The box's top edge: a rule between the title and the status block.
+    _draw_hrule(stdscr, 2, header_sep_width)
+    status_block_end = draw_status_block(stdscr, 3, status_lines, header_sep_width)
+    # The header's own top edge below the status block.
+    _draw_hrule(stdscr, 3 + status_block_end, header_sep_width)
+    _draw_hrule(stdscr, header_row + 1, header_sep_width)
+    return header_line
 
 
 def _draw_utxo_rows(
@@ -377,52 +432,102 @@ def _draw_utxo_rows(
     display_items: list[UTXOInfo | None],
     cursor_pos: int,
     scroll_offset: int,
-    list_start: int,
     list_height: int,
-    height: int,
+    list_start: int,
     width: int,
+    sep_width: int,
+    address_utxo_counts: dict[str, int],
+    columns: list[tuple[str, int]],
 ) -> None:
-    """Draw the visible UTXO rows (and mixdepth separators)."""
+    """Draw the visible UTXO rows with bordered separators, freeze marks and colors.
+
+    Marks: [F] frozen, [!] an unfrozen fidelity bond, [ ] anything else. A
+    frozen bond shows [F]; its Label/State columns still describe the bond.
+    Rows share the selector's layout and palette (yellow cursor, bright red
+    frozen and still-timelocked bonds, magenta expired bonds, RU! badges
+    behind the right border).
+    """
     import curses
 
-    separator = "-" * min(len(_FREEZE_COL_HEADER) + 5, width - 1)
-    prev_address = ""
     for i, item in enumerate(display_items):
         if i < scroll_offset or i >= scroll_offset + list_height:
             continue
-
         display_row = list_start + (i - scroll_offset)
-        if display_row >= height - 3:
-            break
 
-        # Separator line between mixdepths.
+        # Two consecutive None entries encode a blank border row followed by
+        # the labelled separator of a new mixdepth; a single None is a
+        # branch-only separator.
         if item is None:
-            try:
-                stdscr.addstr(display_row, 0, separator, curses.color_pair(1) | curses.A_DIM)
-            except curses.error:
+            stdscr.addstr(display_row, 0, "|", curses.A_NORMAL)
+            inner_width = sep_width - 1
+            if i + 1 < len(display_items) and display_items[i + 1] is None:
+                # Blank border-only row above a mixdepth title.
                 pass
-            prev_address = ""  # Reset on mixdepth change
+            else:
+                parts = group_separator_parts(display_items, i)
+                if parts is not None:
+                    md_part, dash_sep, branch_part, full_title = parts
+                    col = 2
+                    if not full_title:
+                        # Branch change: dashes strike out the "Mixdepth N"
+                        # part; the branch name keeps its column and color.
+                        stdscr.addstr(display_row, col, "-" * len(md_part), curses.A_NORMAL)
+                        col += len(md_part)
+                    else:
+                        stdscr.addstr(
+                            display_row, col, md_part, curses.color_pair(3) | curses.A_BOLD
+                        )
+                        col += len(md_part)
+                    stdscr.addstr(display_row, col, dash_sep, curses.color_pair(3))
+                    col += len(dash_sep)
+                    if col + len(branch_part) + 1 <= sep_width - 1:
+                        stdscr.addstr(display_row, col, f"{branch_part} ", curses.color_pair(3))
+                        col += len(branch_part) + 1
+                    stdscr.addstr(display_row, col, "-" * (sep_width - 1 - col), curses.A_NORMAL)
+                else:
+                    stdscr.addstr(display_row, 1, "-" * inner_width, curses.A_NORMAL)
+            stdscr.addstr(display_row, sep_width, "|", curses.A_NORMAL)
             continue
 
-        line = _build_utxo_line(item, prev_address)
-        prev_address = item.address
-
-        if len(line) > width - 1:
-            line = line[: width - 4] + "..."
+        if item.frozen:
+            mark = "[F]"
+        elif item.is_fidelity_bond:
+            mark = "[!]"
+        else:
+            mark = "[ ]"
+        line = f"| {mark} | " + format_utxo_line(
+            item,
+            width,
+            None,
+            width,
+            columns=columns,
+            mark_title="F",
+            state_override=_freeze_state_col(item),
+            reused=_is_address_reused(item, address_utxo_counts),
+        )
 
         if i == cursor_pos:
             attr = curses.color_pair(2) | curses.A_REVERSE
-        elif item.frozen:
-            attr = curses.color_pair(3)
+        elif item.frozen or item.is_locked:
+            # Frozen or still-timelocked bond: both are immutable from this
+            # TUI, so both signal stop in bright red like the selector.
+            attr = curses.color_pair(4) | curses.A_BOLD
         elif item.is_fidelity_bond:
+            # Expired bond: spendable, but its address is published on the
+            # network, so only magenta like the selector's unlocked bonds.
             attr = curses.color_pair(5)
         else:
-            attr = curses.color_pair(4)
+            attr = curses.color_pair(1)  # Spendable UTXOs stay green
 
-        try:
-            stdscr.addstr(display_row, 0, line[: width - 1], attr)
-        except curses.error:
-            pass
+        stdscr.addstr(display_row, 0, "|", curses.A_NORMAL)
+        stdscr.addstr(display_row, 1, line[1:-1], attr)
+        stdscr.addstr(display_row, len(line) - 1, "|", curses.A_NORMAL)
+        if _is_address_reused(item, address_utxo_counts):
+            # Overdraw the flush RU! cell (inside the border) in red bold.
+            ru_col = len(line) - 4
+            stdscr.attron(curses.color_pair(4) | curses.A_BOLD)
+            stdscr.addstr(display_row, ru_col, "RU!")
+            stdscr.attroff(curses.color_pair(4) | curses.A_BOLD)
 
 
 def _format_freeze_footer_stats(utxo_items: list[UTXOInfo]) -> str:
@@ -481,40 +586,73 @@ def _format_freeze_footer_stats(utxo_items: list[UTXOInfo]) -> str:
     return "\n".join(lines)
 
 
-def _draw_freeze_footer(
-    stdscr: curses.window,
+def _freeze_footer_rows(
+    sep_width: int,
     utxo_items: list[UTXOInfo],
+    cursor_item: UTXOInfo | None,
+    address_utxo_counts: dict[str, int],
     error_message: str | None,
     error_active: bool,
-    height: int,
-    width: int,
-) -> None:
-    """Draw the separator, optional error line, and footer help lines."""
+) -> list[tuple[str, int]]:
+    """Lay out the footer sections before reserving space for the coin rows.
+
+    Freeze Details holds the per-category statistics (wrapped between
+    fields), UTXO Status describes the coin under the cursor (wrapped the
+    same way), and the note row carries an active error or an RU! warning
+    (reserved even when empty so cursor moves do not resize the list).
+    ``sep_width`` is the table's separator span
+    (:func:`jmwallet.utxo_tui._table_sep_width`): the footer box spans the
+    table's full width -- framed separators and framed text rows, borders
+    at columns 0 and ``sep_width``.
+    """
     import curses
 
-    stats_lines = _format_freeze_footer_stats(utxo_items).split("\n")
-    legend = " Space/Tab: toggle | j/k: navigate | a: freeze all | n: unfreeze all | q: exit"
-
-    # Layout grows upward from the legend: stats line(s), then the separator.
-    separator_row = height - 3 - len(stats_lines)
-    stdscr.addstr(separator_row, 0, "-" * min(len(_FREEZE_COL_HEADER) + 5, width - 1))
-
+    content_width = max(1, sep_width - 4)
+    separator = ("|" + "-" * (sep_width - 1) + "|", curses.A_NORMAL)
+    title_attr = curses.color_pair(3) | curses.A_BOLD
+    # The first separator closes the table's bottom edge (the frame filler
+    # keeps the border columns connected above it).
+    rows = [separator, ("Freeze Details", title_attr)]
+    for stats_line in _format_freeze_footer_stats(utxo_items).split("\n"):
+        rows.extend(
+            (line, curses.A_BOLD) for line in wrap_status_text(stats_line.strip(), content_width)
+        )
+    rows.extend([separator, ("UTXO Status", title_attr)])
+    status_text = ""
+    if cursor_item is not None:
+        # Shared payload: "Outpoint:" gets its own line (forced break, no
+        # separator before the value); the value moves whole below the
+        # label when the line is too wide (never broken mid-value).
+        status_text = utxo_status_text(cursor_item)
+    # The status block shows exactly the cursor coin's payload -- no
+    # max-reserve padding over all coins: the padding rendered as a visible
+    # empty line whenever the cursor coin wrapped shorter than the wallet
+    # maximum (e.g. the one-column window where a 2-digit-vout outpoint
+    # tips the wrap threshold), and it flipped around on resize
+    # (user decision 2026-11-15). The footer height may breathe by one line
+    # when coins of different status heights alternate under the cursor;
+    # that cost is accepted (RU!/error note stays conditional, see below).
+    status_lines = wrap_status_text(status_text, content_width)
+    rows.extend((line, curses.A_BOLD) for line in status_lines)
+    # The note row exists only when there is something to show (active error
+    # or RU! warning); an always-reserved empty row wasted a list line in the
+    # overwhelmingly common clean case (user decision 2026-11-15).
+    note = ""
     if error_active and error_message:
-        try:
-            stdscr.addstr(
-                height - 1, 0, f" ERROR: {error_message}"[: width - 1], curses.color_pair(3)
-            )
-        except curses.error:
-            pass
-
-    stdscr.attron(curses.A_BOLD)
-    try:
-        for i, line in enumerate(stats_lines):
-            stdscr.addstr(separator_row + 1 + i, 0, line[: width - 1])
-        stdscr.addstr(height - 2, 0, legend[: width - 1])
-    except curses.error:
-        pass
-    stdscr.attroff(curses.A_BOLD)
+        note = f"ERROR: {error_message}"
+    elif cursor_item is not None and _is_address_reused(cursor_item, address_utxo_counts):
+        note = "RU! Warning: Address reuse reduces privacy"
+    if note:
+        rows.append((_clip(note, content_width), curses.color_pair(4) | curses.A_BOLD))
+    rows.extend([separator, ("Controls", title_attr)])
+    rows.extend(
+        (line, curses.A_NORMAL)
+        for line in align_control_columns(_FREEZE_CONTROLS_HINT, content_width)
+    )
+    # The closing separator is the box's bottom edge; the render loop keeps
+    # the terminal's last row empty below it (a one-cell black frame).
+    rows.append(separator)
+    return rows
 
 
 def _render_freeze_screen(
@@ -524,40 +662,111 @@ def _render_freeze_screen(
     scroll_offset: int,
     error_message: str | None,
     error_active: bool,
-) -> tuple[int, int]:
-    """Render the whole freeze screen; return ``(scroll_offset, list_height)``."""
-    import curses
+    wallet: WalletService,
+    wallet_name: str,
+) -> tuple[int, int, str]:
+    """Render the whole freeze screen.
 
+    Returns ``(scroll_offset, list_height, resize_reason)``. With too
+    little room for the framed layout nothing is drawn, the list height
+    is 0 and ``resize_reason`` names the dimension to enlarge
+    (``"width"``/``"height"``); the event loop then shows the matching
+    resize prompt.
+    """
     stdscr.clear()
     height, width = stdscr.getmaxyx()
+    utxo_items = [u for u in display_items if u is not None]
+    columns = _table_columns(width, utxo_items, "F", state_tokens=FREEZE_STATE_TOKENS)
 
-    header = " — UTXO Freeze Manager —"
-    stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-    stdscr.addstr(1, 0, header.center(width)[:width])
-    stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
+    # Status block above the column titles (whiptail menu_header style).
+    # The maker status is process-derived (start-path independent); the
+    # wallet identity comes precomputed from the TUI runner (name/fingerprint).
+    sep_width = _table_sep_width(columns)
+    status_lines = status_header_lines(
+        sep_width,
+        wallet_name,
+        wallet.wallet_fingerprint,
+        maker_bot_status(),
+    )
+    status_count = len(status_lines)
 
-    stdscr.addstr(3, 0, _FREEZE_COL_HEADER[: width - 1])
-    stdscr.addstr(4, 0, "-" * min(len(_FREEZE_COL_HEADER) + 5, width - 1))
+    # Address reuse detection: count UTXOs per address (shared RU! logic).
+    address_utxo_counts: dict[str, int] = {}
+    for item in utxo_items:
+        address_utxo_counts[item.address] = address_utxo_counts.get(item.address, 0) + 1
 
-    list_start = 5  # Data starts here (+1 blank line under the header rule)
-    # Reserve the footer separator, stats, legend, and error line before
-    # sizing the scrollable list. Bonds need a second stats line.
-    has_bonds = any(u is not None and u.is_fidelity_bond for u in display_items)
-    separator_row = height - (5 if has_bonds else 4)
-    list_height = separator_row - list_start
-
-    # Keep the cursor on screen.
-    scroll_offset = adjust_scroll(cursor_pos, scroll_offset, list_height)
-
-    _draw_utxo_rows(
-        stdscr, display_items, cursor_pos, scroll_offset, list_start, list_height, height, width
+    cursor_item = display_items[cursor_pos] if cursor_pos < len(display_items) else None
+    footer_rows = _freeze_footer_rows(
+        sep_width,
+        utxo_items,
+        cursor_item,
+        address_utxo_counts,
+        error_message,
+        error_active,
     )
 
-    utxo_items = [u for u in display_items if u is not None]
-    _draw_freeze_footer(stdscr, utxo_items, error_message, error_active, height, width)
+    list_start = 6 + status_count
+    # Full layout widens the address column to fill the terminal exactly
+    # (right border in the last usable column); the compact layout stays at
+    # its own table width, so every border reads from the columns.
+    # One blank row stays below the footer box (black frame at the
+    # screen's bottom edge); it shrinks the scrollable region.
+    list_height = height - list_start - len(footer_rows) - 1
+    if width < max(80, _minimum_table_width(columns)):
+        # The table itself cannot fit: the fix is horizontal space.
+        return scroll_offset, 0, "width"
+    if list_height < 1:
+        # Width is fine but the vertical budget (title rules, status
+        # block, footer, blank frame row) leaves no list row. First try
+        # the one-line status block before blaming the terminal height:
+        # a screen that rendered before the status block must keep
+        # rendering with it.
+        if status_count > 1:
+            retry = status_header_lines(
+                sep_width,
+                wallet_name,
+                wallet.wallet_fingerprint,
+                maker_bot_status(),
+                max_lines=1,
+            )
+            retry_height = height - (6 + len(retry)) - len(footer_rows) - 1
+            if retry_height >= 1:
+                status_lines = retry
+                status_count = len(retry)
+                list_start = 6 + status_count
+                list_height = retry_height
+            else:
+                return scroll_offset, 0, "height"
+        else:
+            return scroll_offset, 0, "height"
 
+    # Keep the cursor on screen.
+    scroll_offset = adjust_scroll(cursor_pos, scroll_offset, list_height, len(display_items))
+
+    _draw_header(stdscr, width, columns, status_lines)
+    # The frame filler keeps the border columns connected across the spare
+    # list rows (rows drawn later win over the filler borders); the footer's
+    # own first separator row doubles as its top edge.
+    # One blank row stays below the footer box (black frame at the screen's
+    # bottom edge); it also keeps the terminal's unwritable bottom-right
+    # corner out of the box entirely.
+    footer_start = height - len(footer_rows) - 1
+    _draw_frame_filler(stdscr, list_start, footer_start, sep_width)
+    _draw_utxo_rows(
+        stdscr,
+        display_items,
+        cursor_pos,
+        scroll_offset,
+        list_height,
+        list_start,
+        width,
+        sep_width,
+        address_utxo_counts,
+        columns,
+    )
+    _draw_footer(stdscr, footer_start, footer_rows, sep_width)
     stdscr.refresh()
-    return scroll_offset, list_height
+    return scroll_offset, list_height, ""
 
 
 @dataclass
@@ -668,6 +877,7 @@ def _run_freeze_tui(
     stdscr: curses.window,
     display_items: list[UTXOInfo | None],
     wallet: WalletService,
+    wallet_name: str,
 ) -> None:
     """Run the curses-based UTXO freeze/unfreeze TUI.
 
@@ -675,7 +885,8 @@ def _run_freeze_tui(
 
     Args:
         stdscr: The curses window.
-        display_items: All UTXOs to display with blank lines between mixdepths.
+        display_items: All UTXOs to display with labelled separators between
+        mixdepth/branch groups.
         wallet: WalletService instance for persisting freeze state.
     """
     import curses
@@ -684,12 +895,13 @@ def _run_freeze_tui(
     curses.curs_set(0)
     curses.use_default_colors()
 
-    # Color pairs
-    curses.init_pair(1, curses.COLOR_CYAN, -1)  # Header
-    curses.init_pair(2, curses.COLOR_YELLOW, -1)  # Cursor line
-    curses.init_pair(3, curses.COLOR_RED, -1)  # Frozen UTXOs
-    curses.init_pair(4, curses.COLOR_GREEN, -1)  # Spendable UTXOs
-    curses.init_pair(5, curses.COLOR_MAGENTA, -1)  # Fidelity bond UTXOs
+    # Palette aligned with the interactive UTXO selector; green stays the
+    # "healthy" spendable color and red marks frozen coins, errors, RU!.
+    curses.init_pair(1, curses.COLOR_GREEN, -1)  # Spendable UTXOs
+    curses.init_pair(2, curses.COLOR_YELLOW, -1)  # Current cursor
+    curses.init_pair(3, curses.COLOR_CYAN, -1)  # Title bar and group titles
+    curses.init_pair(4, curses.COLOR_RED, -1)  # Frozen rows (bold), errors and RU! warnings
+    curses.init_pair(5, curses.COLOR_MAGENTA, -1)  # Unfrozen fidelity bonds
 
     state = _FreezeTUIState()
     # Land the cursor on the first selectable (toggleable, non-separator) item
@@ -702,15 +914,37 @@ def _run_freeze_tui(
         if not error_active:
             state.error_message = None
 
-        state.scroll_offset, list_height = _render_freeze_screen(
-            stdscr,
-            display_items,
-            state.cursor_pos,
-            state.scroll_offset,
-            state.error_message,
-            error_active,
-        )
+        try:
+            state.scroll_offset, list_height, resize_reason = _render_freeze_screen(
+                stdscr,
+                display_items,
+                state.cursor_pos,
+                state.scroll_offset,
+                state.error_message,
+                error_active,
+                wallet,
+                wallet_name,
+            )
+        except curses.error:
+            # Do not dispatch freeze actions after an interrupted repaint.
+            # The cause of the interruption is not diagnosable here, so the
+            # generic prompt text stays.
+            draw_resize_prompt(stdscr, stdscr.getmaxyx()[1])
+            if stdscr.getch() in (ord("q"), 27):
+                return
+            continue
+        if resize_reason:
+            # Too little room for the framed layout, with the failing
+            # dimension named: show the shared resize prompt and ignore
+            # all input except q/Escape.
+            draw_resize_prompt(stdscr, stdscr.getmaxyx()[1], resize_reason)
+            if stdscr.getch() in (ord("q"), 27):
+                return
+            continue
 
         key = stdscr.getch()
+        if key == ord("?"):
+            show_help_overlay(stdscr, FREEZE_STATE_TOKENS, _HELP_TITLE)
+            continue
         if not _handle_freeze_key(key, state, display_items, wallet, list_height):
             return
