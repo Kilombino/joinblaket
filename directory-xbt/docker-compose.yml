@@ -16,7 +16,7 @@ name: joinblaket-directory
 
 services:
   directory:
-    image: ghcr.io/kilombino/joinblaket-directory:0.43.0-xbt8
+    image: ghcr.io/kilombino/joinblaket-directory:0.44.1-xbt1@sha256:d22285e66cb7bfc6bad0d35e0fadcc88390e51956df925baecdb1a2a8c954e1e
     environment:
       # "mainnet" here = BTC mainnet; on the wire the handshake says "xbt".
       - NETWORK_CONFIG__NETWORK=mainnet
