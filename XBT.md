@@ -1,8 +1,8 @@
 # JoinMarket-NG for Bitcoin BLAKE2b (BTC)
 
 This branch (`xbt`) is a small, auditable patch on top of upstream
-JoinMarket-NG **0.43.0** (tag `0.43.0`, commit
-`0f1e08eafb6b5817b7faba808362a181dbfc52a2`) that makes it safe to run
+JoinMarket-NG **0.44.1** (tag `0.44.1`, commit
+`3dc893bc5a9bb30ae63ffd42c40d7c3456313183`) that makes it safe to run
 CoinJoins on the Bitcoin BLAKE2b chain (BTC, which moved to BLAKE2b proof of
 work at height 961640; its node is Bitcoin Knots with BLAKE2b proof of work).
 
@@ -13,7 +13,7 @@ closes those holes and is **BLAKE2b-only**: it cannot be used on the SHA-256 cha
 
 ## What changes and why
 
-| Area | Upstream 0.43.0 | This build | Why |
+| Area | Upstream 0.44.1 | This build | Why |
 |---|---|---|---|
 | Wire network | Handshakes send `"network": "mainnet"` | Send and require `"xbt"` (`"xbt-regtest"`, `"xbt-testnet"`, `"xbt-signet"` on test networks). Directories, peers (directory-relayed and direct onion connections) and directory replies with any other value are refused. | The handshake network is the only thing separating markets. Without this an XBT wallet joins the Bitcoin market (and vice versa). |
 | Default directories | 8 hardcoded mainnet onions, 3 signet | None. Maker and taker refuse to start: *"No directory servers configured… set directory_servers to XBT directories"*. | The defaults are real-Bitcoin directories. |
@@ -136,6 +136,26 @@ set it, all with a bot token from @BotFather and the chat id:
   or the same two lines in `/data/telegram.env`.
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
+
+### Upstream 0.44.1 (0.44.1-xbt1)
+
+Upstream 0.44.0 + 0.44.1 merged into `xbt` (a merge, not a rebase: the XBT
+patch keeps its history). Nothing changes for BLAKE2b; all of it applies as is:
+
+* Makers refuse a CoinJoin whose `nLockTime` is more than 6 blocks past their
+  node's tip, and inputs with a BIP68 relative locktime. Takers drop makers that
+  declare inputs from the taker's own wallet, or whose change address equals their
+  CoinJoin address, and handle key-only `!pubkey` replies more carefully
+  (`bare_pubkey_policy`; JoinBlaket makers always send the extended reply).
+* The orderbook watcher verifies bonds on `bitcoin_network` and caps bond lookups
+  per update. In this build `bitcoin_network` must equal `network`, so bonds are
+  still derived as `bc1`/`bcrt1` P2WSH and looked up with `gettxout` on your own
+  BLAKE2b node; there is still no mempool or Neutrino fallback.
+* jmwalletd: `POST /taker/coinjoin` returns `{"run_id": …}` and `GET /taker/status`
+  reports the same `run_id` (next to JoinBlaket's `error_code`/`error_params`);
+  confirmed CoinJoins are recorded in the wallet history.
+* Bounded memory for message deduplication and peer lists, linear-time PSBT
+  parsing, private Tor hidden-service keys; image base pins updated as upstream.
 
 ### Directories reached at start, on Telegram (0.43.0-xbt11)
 
@@ -316,7 +336,7 @@ Fail closed: if the filter is down, Jam shows the node as unreachable.
 
 ## Reproducible image
 
-`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.43.0-xbt11` from
+`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt1` from
 `git archive` of this repository and of the Jam fork (committed files only),
 with every input pinned (base image digest, Debian snapshot, Node.js sha256,
 `pip --require-hashes`, `npm ci` integrity), `SOURCE_DATE_EPOCH` = the time
@@ -332,7 +352,7 @@ OCI=/tmp/b.tar NO_CACHE=1 xbt-docker/build.sh ../jam-xbt
 # both architectures at once (needs QEMU/binfmt for arm64), as published:
 PLATFORM=linux/amd64,linux/arm64 OCI=/tmp/multi.tar xbt-docker/build.sh ../jam-xbt
 # compare with the registry (the digest of the tag's index):
-docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.43.0-xbt11
+docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt1
 ```
 
 Without `OCI` the image is loaded into Docker and `build.sh` prints its id
@@ -350,14 +370,14 @@ API + Jam) listens on the container interface; Tor (SOCKS 28185, control
 
 ```sh
 git clone https://github.com/joinmarket-ng/joinmarket-ng.git && cd joinmarket-ng
-git -c advice.detachedHead=false checkout 0.43.0
-git rev-parse HEAD   # must print 0f1e08eafb6b5817b7faba808362a181dbfc52a2
+git -c advice.detachedHead=false checkout 0.44.1
+git rev-parse HEAD   # must print 3dc893bc5a9bb30ae63ffd42c40d7c3456313183
 # (optionally verify the upstream release signatures as in install.sh)
-git diff 0.43.0..v0.43.0-xbt11 # in this repository: the complete XBT patch
-git log --oneline 0.43.0..v0.43.0-xbt11
+git diff 0.44.1..v0.44.1-xbt1 # in this repository: the complete XBT patch
+git log --oneline 0.44.1..v0.44.1-xbt1
 ```
 
-The patch only touches the files listed by `git diff --stat 0.43.0..v0.43.0-xbt11`;
+The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt1`;
 everything else is upstream byte for byte.
 
 ### How this was tested

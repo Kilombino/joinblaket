@@ -1640,6 +1640,8 @@ async def test_maker_refuses_locktime_beyond_current_height(locktime: int, signs
 
     with (
         patch("maker.coinjoin.verify_unsigned_transaction", return_value=(True, "")),
+        # XBT build: the unified sighash needs the spent outputs before signing.
+        patch.object(session, "_lookup_spent_outputs", new=AsyncMock(return_value=(XBT_SPENT, ""))),
         patch.object(session, "_sign_transaction", new=sign),
     ):
         success, response = await session.handle_tx(_maker_signing_tx(session, locktime=locktime))

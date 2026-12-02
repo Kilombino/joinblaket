@@ -817,6 +817,8 @@ class TestStopCoinjoin:
         mock_taker.state = TakerState.FETCHING_ORDERBOOK
         mock_taker.txid = ""
         mock_taker.last_failure_reason = None
+        mock_taker.last_failure_code = None  # JoinBlaket taker/status error_code
+        mock_taker.last_failure_params = {}
         mock_taker.last_broadcast_policy = None
         mock_taker.last_broadcast_method = None
         mock_taker.last_broadcast_fallback_reason = None
