@@ -23,11 +23,12 @@ Rules (enforce mode, the default):
   * denied calls are logged with the method name only, never the params.
 
 The list was taken from the traffic of every JoinBlaket flow in a regtest lab
-(record mode, see XBT.md "RPC filter"), then checked against the code. Two
-things it does on purpose: the orderbook watcher's bond check first tries
-listunspent on a wallet named "jm_descriptor_wallet" (the backend's default
-name; JoinBlaket never creates it) and falls back to gettxout: that first call
-is denied, so it can never read a wallet of that name that someone else made.
+(record mode, see XBT.md "RPC filter"), then checked against the code. One
+thing it does on purpose: a wallet named "jm_descriptor_wallet" (the
+backend's default name; JoinBlaket never creates it) is not a JoinBlaket
+wallet, so nothing can read one that someone else made. (Up to 0.44.1-xbt1 the
+orderbook watcher's bond check tried listunspent there first and logged a
+DENIED line per bond; since 0.44.1-xbt2 it asks gettxout only.)
 
 Record mode (JM_RPC_FILTER_MODE=record) forwards everything and writes each
 (method, scope) once to JM_RPC_FILTER_RECORD_FILE: it is for building the list,

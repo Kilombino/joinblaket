@@ -65,10 +65,14 @@ def _create_blockchain_backend(settings: object) -> BlockchainBackend | None:
         logger.bind(sensitive=True).info(
             f"Using Bitcoin Core backend for bond verification (RPC: {rpc_url})"
         )
+        # XBT build: the watcher has no wallet of its own; a listunspent on the
+        # backend's default wallet name only got denied by the RPC filter on
+        # every bond check. Bonds are other makers' coins: gettxout only.
         return DescriptorWalletBackend(
             rpc_url=rpc_url,
             rpc_user=rpc_user,
             rpc_password=rpc_password,
+            wallet_utxo_lookup=False,
         )
 
     if backend_type == "neutrino":

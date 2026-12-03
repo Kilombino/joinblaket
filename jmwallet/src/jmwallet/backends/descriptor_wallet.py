@@ -190,6 +190,7 @@ class DescriptorWalletBackend(BlockchainBackend):
         import_timeout: float = IMPORT_RPC_TIMEOUT,
         scan_start_height: int | None = None,
         scan_lookback_blocks: int = DEFAULT_SCAN_LOOKBACK_BLOCKS,
+        wallet_utxo_lookup: bool = True,
     ):
         """
         Initialize descriptor wallet backend.
@@ -202,6 +203,9 @@ class DescriptorWalletBackend(BlockchainBackend):
             import_timeout: Timeout for descriptor import operations
             scan_start_height: Explicit initial scan height, overriding lookback
             scan_lookback_blocks: Blocks to look back when no explicit start is set
+            wallet_utxo_lookup: Let get_utxo() look in the wallet (listunspent)
+                before gettxout. False for users without a wallet of their own
+                (the orderbook watcher's bond checks): straight to gettxout.
         """
         self.rpc_url = rpc_url.rstrip("/")
         warn_if_unencrypted_remote_http(self.rpc_url)
@@ -211,6 +215,7 @@ class DescriptorWalletBackend(BlockchainBackend):
         self.import_timeout = import_timeout
         self._scan_start_height = scan_start_height
         self._scan_lookback_blocks = scan_lookback_blocks
+        self.wallet_utxo_lookup = wallet_utxo_lookup
 
         logger.bind(sensitive=True).info(
             f"Initialized DescriptorWalletBackend with wallet: {wallet_name}"
@@ -2286,9 +2291,13 @@ class DescriptorWalletBackend(BlockchainBackend):
         """
         # First check wallet UTXOs (fast)
         try:
-            utxos = await self._rpc_call(
-                "listunspent",
-                [0, 9999999],
+            utxos = (
+                await self._rpc_call(
+                    "listunspent",
+                    [0, 9999999],
+                )
+                if self.wallet_utxo_lookup
+                else []
             )
             for utxo_data in utxos:
                 if utxo_data["txid"] == txid and utxo_data["vout"] == vout:
