@@ -137,6 +137,21 @@ set it, all with a bot token from @BotFather and the chat id:
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
 
+### Fixes from StartOS logs (0.44.1-xbt2)
+
+* **A maker's bond shows at once.** A maker's public offer carries no fidelity
+  bond proof (the proof is signed for one recipient), so the orderbook watcher
+  gets it by sending `!orderbook` when it sees a new maker. That request was
+  rate-limited to one a minute and *dropped* inside the window: a maker that
+  started less than a minute after the watcher (StartOS/Umbrel/Docker start
+  Earn right after the container) stayed in Jam's order book with bond value 0
+  until the 30-minute refresh, or until Earn was restarted. Now the request is
+  deferred to the end of the window instead (jmcore `directory_client.py`; the
+  same in 0.43 and upstream 0.44.1).
+* **No more `DENIED listunspent` in the log.** The watcher's bond check asks
+  `gettxout` only (it has no wallet; the first lookup in the default wallet
+  name was denied by the RPC filter once per bond, every 30 s).
+
 ### Upstream 0.44.1 (0.44.1-xbt1)
 
 Upstream 0.44.0 + 0.44.1 merged into `xbt` (a merge, not a rebase: the XBT
@@ -275,7 +290,10 @@ mempool), `testmempoolaccept` (`jm-wallet send`), `unloadwallet` and
 flows then ran in enforce mode: all passed and nothing was denied except, on
 purpose, the orderbook watcher's first bond lookup (`listunspent` on the
 backend's default wallet name `jm_descriptor_wallet`, which JoinBlaket never
-creates; it falls back to `gettxout`). Telegram notices do not use the node.
+creates; it falls back to `gettxout`). Since 0.44.1-xbt2 the watcher asks
+`gettxout` only, so a running JoinBlaket logs no DENIED line at all: one in
+the log means something called outside the list. Telegram notices do not use
+the node.
 
 Where it runs:
 
@@ -336,7 +354,7 @@ Fail closed: if the filter is down, Jam shows the node as unreachable.
 
 ## Reproducible image
 
-`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt1` from
+`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt2` from
 `git archive` of this repository and of the Jam fork (committed files only),
 with every input pinned (base image digest, Debian snapshot, Node.js sha256,
 `pip --require-hashes`, `npm ci` integrity), `SOURCE_DATE_EPOCH` = the time
@@ -352,7 +370,7 @@ OCI=/tmp/b.tar NO_CACHE=1 xbt-docker/build.sh ../jam-xbt
 # both architectures at once (needs QEMU/binfmt for arm64), as published:
 PLATFORM=linux/amd64,linux/arm64 OCI=/tmp/multi.tar xbt-docker/build.sh ../jam-xbt
 # compare with the registry (the digest of the tag's index):
-docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt1
+docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt2
 ```
 
 Without `OCI` the image is loaded into Docker and `build.sh` prints its id
@@ -373,11 +391,11 @@ git clone https://github.com/joinmarket-ng/joinmarket-ng.git && cd joinmarket-ng
 git -c advice.detachedHead=false checkout 0.44.1
 git rev-parse HEAD   # must print 3dc893bc5a9bb30ae63ffd42c40d7c3456313183
 # (optionally verify the upstream release signatures as in install.sh)
-git diff 0.44.1..v0.44.1-xbt1 # in this repository: the complete XBT patch
-git log --oneline 0.44.1..v0.44.1-xbt1
+git diff 0.44.1..v0.44.1-xbt2 # in this repository: the complete XBT patch
+git log --oneline 0.44.1..v0.44.1-xbt2
 ```
 
-The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt1`;
+The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt2`;
 everything else is upstream byte for byte.
 
 ### How this was tested
