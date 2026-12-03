@@ -67,6 +67,9 @@ from jmcore.protocol import (
 )
 from jmcore.tasks import spawn_task
 
+# Minimum seconds between !orderbook requests triggered by new peers.
+NEW_PEER_ORDERBOOK_MIN_INTERVAL = 60.0
+
 
 class OfferWithTimestamp:
     """Wrapper for Offer with metadata for staleness tracking."""
@@ -319,6 +322,12 @@ class DirectoryClient:
         self.initial_orderbook_received = False
         self.last_orderbook_request_time: float = 0.0
         self.last_offer_received_time: float | None = None
+        # A new peer seen within NEW_PEER_ORDERBOOK_MIN_INTERVAL of the last
+        # !orderbook request: ask again once that window has passed, instead of
+        # waiting for the periodic refresh (up to 30 min). Public offer
+        # announcements carry no fidelity bond proof (it is per-recipient), so
+        # until we ask, a new maker's offer shows without its bond.
+        self._new_peer_orderbook_pending = False
         self._last_orderbook_request_failed = False
         self.neutrino_compat = neutrino_compat
         self.nick_auth_mode = nick_auth_mode
@@ -1726,6 +1735,7 @@ class DirectoryClient:
             return False
 
         self.last_orderbook_request_time = time.monotonic()
+        self._new_peer_orderbook_pending = False
         pubmsg = {
             "type": MessageType.PUBMSG.value,
             "line": f"{self.nick}!PUBLIC!orderbook",
@@ -1793,7 +1803,11 @@ class DirectoryClient:
             try:
                 if request_orderbook:
                     current_time = time.monotonic()
-                    if self._orderbook_request_due(current_time):
+                    if self._orderbook_request_due(current_time) or (
+                        self._new_peer_orderbook_pending
+                        and current_time - self.last_orderbook_request_time
+                        > NEW_PEER_ORDERBOOK_MIN_INTERVAL
+                    ):
                         await self._send_orderbook_request()
 
                 # First check if we have buffered messages from previous operations
@@ -1890,15 +1904,20 @@ class DirectoryClient:
                                                 f"Failed to request peerlist for new peer: {e}"
                                             )
 
-                                    # Request orderbook from new peer (rate-limited)
-                                    if (
-                                        request_orderbook
-                                        and current_time - self.last_orderbook_request_time > 60.0
-                                        and await self._send_orderbook_request()
-                                    ):
-                                        logger.bind(sensitive=True).debug(
-                                            f"Sent !orderbook request for new peer {from_nick}"
-                                        )
+                                    # Request orderbook from new peer (rate-limited;
+                                    # within the window, deferred rather than dropped)
+                                    if request_orderbook:
+                                        if (
+                                            current_time - self.last_orderbook_request_time
+                                            > NEW_PEER_ORDERBOOK_MIN_INTERVAL
+                                        ):
+                                            if await self._send_orderbook_request():
+                                                logger.bind(sensitive=True).debug(
+                                                    "Sent !orderbook request for new peer "
+                                                    f"{from_nick}"
+                                                )
+                                        else:
+                                            self._new_peer_orderbook_pending = True
 
                                 if msg_type == MessageType.PUBMSG.value and to_nick == "PUBLIC":
                                     self._handle_public_offer_cancellation(rest, from_nick)

@@ -1533,6 +1533,51 @@ async def test_listen_continuously_uses_refresh_interval_after_caching_offer() -
     assert client.last_orderbook_request_time == 1_900.0
 
 
+@pytest.mark.asyncio
+async def test_new_peer_within_rate_limit_gets_deferred_orderbook_request() -> None:
+    """A maker that appears soon after our !orderbook is asked once the window passes.
+
+    Its public announcement carries no fidelity bond proof; only the reply to
+    !orderbook does. Dropping the request left the offer without its bond until
+    the 30-minute refresh (seen as bond value 0 right after starting a maker).
+    """
+    client = DirectoryClient("host", 1234, "mainnet")
+    client.connection = AsyncMock()
+    client.get_peerlist_with_features = AsyncMock(return_value=[])
+    clock = {"now": 0.0}
+    sends_at: list[float] = []
+
+    async def send(_data: bytes) -> None:
+        sends_at.append(clock["now"])
+
+    client.connection.send.side_effect = send
+    receive_calls = 0
+
+    async def receive() -> bytes:
+        nonlocal receive_calls
+        receive_calls += 1
+        if receive_calls == 1:
+            clock["now"] = 30.0  # new maker announces 30 s after our request
+            return json.dumps(_make_offer_msg()).encode("utf-8")
+        if receive_calls == 2:
+            clock["now"] = 59.0  # still inside the window: nothing sent
+        elif receive_calls == 3:
+            clock["now"] = 61.0  # window passed: the deferred request goes out
+        elif receive_calls == 4:
+            clock["now"] = 130.0  # and only once
+        else:
+            client.stop()
+        raise TimeoutError()
+
+    client.connection.receive.side_effect = receive
+
+    with patch("jmcore.directory_client.time.monotonic", side_effect=lambda: clock["now"]):
+        await client.listen_continuously()
+
+    assert sends_at == [0.0, 61.0]
+    assert client._new_peer_orderbook_pending is False
+
+
 def test_orderbook_request_returns_to_zero_offer_interval_after_cache_is_emptied() -> None:
     """An emptied live cache must not retain the slower populated refresh cadence."""
     client = DirectoryClient("host", 1234, "mainnet")
