@@ -137,6 +137,28 @@ set it, all with a bot token from @BotFather and the chat id:
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
 
+### Earn stays on (0.44.1-xbt3)
+
+* **Earn comes back after a restart.** Starting Earn saves the wallet name and
+  the offer (type, minimum size, fees) in `<data_dir>/xbt-maker-wanted.json`
+  (mode 600; never a password or the seed). Only Stop removes it: locking the
+  wallet, restarting the container or the box, or a crash keep it. After a
+  restart the maker starts again by itself when that wallet is unlocked, once
+  the wallet sync is done (so the fidelity bond is found), and Jam's Earn page
+  says it was turned back on. JoinBlaket cannot unlock the wallet on its own:
+  the password is never stored, so open Jam once after a restart.
+* **A failed maker is retried.** If the maker stops with an error while the
+  wallet stays unlocked and nobody pressed Stop, it starts again after 30 s,
+  then 1, 2, 4, 8 and every 10 minutes (logged as `Earn: starting the maker
+  again`). Meanwhile Earn counts as on, and Stop works.
+* **Stop asks first.** Stop on the Earn page opens a confirmation, so a stray
+  tap on a phone no longer withdraws the offer. Stop is also reachable while
+  the maker is still starting.
+* **Show logs works.** Jam asks `/jam/api/v0/features` before it enables
+  Settings › Show logs, and reads `/jam/api/v0/log/jmwalletd_stdout.log`.
+  jmwalletd now serves both (the log is the same in-memory buffer as
+  `/api/v1/logs`, behind the same login; any other file name is a 404).
+
 ### Fixes from StartOS logs (0.44.1-xbt2)
 
 * **A maker's bond shows at once.** A maker's public offer carries no fidelity
@@ -354,7 +376,7 @@ Fail closed: if the filter is down, Jam shows the node as unreachable.
 
 ## Reproducible image
 
-`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt2` from
+`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt3` from
 `git archive` of this repository and of the Jam fork (committed files only),
 with every input pinned (base image digest, Debian snapshot, Node.js sha256,
 `pip --require-hashes`, `npm ci` integrity), `SOURCE_DATE_EPOCH` = the time
@@ -370,7 +392,7 @@ OCI=/tmp/b.tar NO_CACHE=1 xbt-docker/build.sh ../jam-xbt
 # both architectures at once (needs QEMU/binfmt for arm64), as published:
 PLATFORM=linux/amd64,linux/arm64 OCI=/tmp/multi.tar xbt-docker/build.sh ../jam-xbt
 # compare with the registry (the digest of the tag's index):
-docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt2
+docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt3
 ```
 
 Without `OCI` the image is loaded into Docker and `build.sh` prints its id
@@ -391,11 +413,11 @@ git clone https://github.com/joinmarket-ng/joinmarket-ng.git && cd joinmarket-ng
 git -c advice.detachedHead=false checkout 0.44.1
 git rev-parse HEAD   # must print 3dc893bc5a9bb30ae63ffd42c40d7c3456313183
 # (optionally verify the upstream release signatures as in install.sh)
-git diff 0.44.1..v0.44.1-xbt2 # in this repository: the complete XBT patch
-git log --oneline 0.44.1..v0.44.1-xbt2
+git diff 0.44.1..v0.44.1-xbt3 # in this repository: the complete XBT patch
+git log --oneline 0.44.1..v0.44.1-xbt3
 ```
 
-The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt2`;
+The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt3`;
 everything else is upstream byte for byte.
 
 ### How this was tested
