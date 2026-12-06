@@ -208,6 +208,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     # Register routers.
     # ------------------------------------------------------------------
     from jmwalletd.routers.coinjoin import router as coinjoin_router
+    from jmwalletd.routers.jam_features import router as jam_features_router
     from jmwalletd.routers.logs import router as logs_router
     from jmwalletd.routers.obwatch import router as obwatch_router
     from jmwalletd.routers.tumbler import router as tumbler_router
@@ -223,6 +224,8 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     app.include_router(obwatch_router, prefix="/api/v1")
     app.include_router(logs_router, prefix="/api/v1")
     app.include_router(xbt_telegram_router, prefix="/api/v1")
+    # Jam's own API (features + log), ahead of the SPA catch-all.
+    app.include_router(jam_features_router, prefix="/jam/api/v0")
 
     # JAM also calls /obwatch/* without the /api/v1 prefix.
     app.include_router(obwatch_router)

@@ -63,6 +63,9 @@ EXPECTED_OPERATION_IDS: dict[tuple[str, str], str] = {
     ("post", "/api/v1/wallet/{walletname}/tumbler/start"): "tumblerstart",
     ("post", "/api/v1/wallet/{walletname}/tumbler/stop"): "tumblerstop",
     ("delete", "/api/v1/wallet/{walletname}/tumbler/plan"): "tumblerplandelete",
+    # jam_features.py (Jam's own /jam/api/v0)
+    ("get", "/jam/api/v0/features"): "jamfeatures",
+    ("get", "/jam/api/v0/log/{file_name}"): "jamlog",
 }
 
 
