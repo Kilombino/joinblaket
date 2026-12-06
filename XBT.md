@@ -137,6 +137,16 @@ set it, all with a bot token from @BotFather and the chat id:
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
 
+### A switch for Earn auto-resume (0.44.1-xbt4)
+
+The Earn page has a switch, **Resume Earn automatically after a restart**, on by
+default, usable with Earn stopped or running. On: the 0.44.1-xbt3 behaviour
+below. Off: as upstream, Earn is not started again after a restart and a failed
+maker is not retried; the saved offer is kept, so turning the switch back on
+works at the next restart. The setting is kept by jmwalletd in
+`<data_dir>/xbt-maker-resume.json` (mode 600), read and set with
+`GET`/`POST /api/v1/xbt/maker-resume` (`{"enabled": true|false}`, logged in).
+
 ### Earn stays on (0.44.1-xbt3)
 
 * **Earn comes back after a restart.** Starting Earn saves the wallet name and
@@ -376,7 +386,7 @@ Fail closed: if the filter is down, Jam shows the node as unreachable.
 
 ## Reproducible image
 
-`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt3` from
+`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt4` from
 `git archive` of this repository and of the Jam fork (committed files only),
 with every input pinned (base image digest, Debian snapshot, Node.js sha256,
 `pip --require-hashes`, `npm ci` integrity), `SOURCE_DATE_EPOCH` = the time
@@ -392,7 +402,7 @@ OCI=/tmp/b.tar NO_CACHE=1 xbt-docker/build.sh ../jam-xbt
 # both architectures at once (needs QEMU/binfmt for arm64), as published:
 PLATFORM=linux/amd64,linux/arm64 OCI=/tmp/multi.tar xbt-docker/build.sh ../jam-xbt
 # compare with the registry (the digest of the tag's index):
-docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt3
+docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt4
 ```
 
 Without `OCI` the image is loaded into Docker and `build.sh` prints its id
@@ -413,11 +423,11 @@ git clone https://github.com/joinmarket-ng/joinmarket-ng.git && cd joinmarket-ng
 git -c advice.detachedHead=false checkout 0.44.1
 git rev-parse HEAD   # must print 3dc893bc5a9bb30ae63ffd42c40d7c3456313183
 # (optionally verify the upstream release signatures as in install.sh)
-git diff 0.44.1..v0.44.1-xbt3 # in this repository: the complete XBT patch
-git log --oneline 0.44.1..v0.44.1-xbt3
+git diff 0.44.1..v0.44.1-xbt4 # in this repository: the complete XBT patch
+git log --oneline 0.44.1..v0.44.1-xbt4
 ```
 
-The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt3`;
+The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt4`;
 everything else is upstream byte for byte.
 
 ### How this was tested
