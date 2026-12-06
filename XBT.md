@@ -137,6 +137,29 @@ set it, all with a bot token from @BotFather and the chat id:
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
 
+### Combining jar 0 deposits (0.44.1-xbt5)
+
+Upstream lets a CoinJoin use only **one deposit** from jar 0 (Apricot,
+mixdepth 0): a coin that did not come out of a CoinJoin there is never
+combined with another, so nobody can link two of your deposits. For a maker
+whose money sits in Apricot as several deposits, the offer is therefore only
+as big as the largest one. The Earn page now has a switch, **Allow combining
+jar 0 (Apricot) deposits in one CoinJoin**, off by default
+(`maker.allow_mixdepth_zero_merge`):
+
+* On, the offer can use all of Apricot, but a large CoinJoin may combine
+  several of your deposits in one transaction, and anyone can then see they
+  have the same owner. The safer way is to move deposits to other jars with
+  CoinJoins first (sweep).
+* Off, when the rule noticeably lowers the offer, the page shows both
+  amounts (the offer's maximum and what Apricot holds), computed with the
+  maker's own balance calls.
+* It is read when Earn starts: a change made while Earn runs applies the
+  next time it starts, and the page says so. The taker is not affected.
+* Kept by jmwalletd in `<data_dir>/xbt-maker-md0.json` (mode 600) through
+  `GET`/`POST /api/v1/xbt/maker-md0` (logged in); with no file, the
+  configured `maker.allow_mixdepth_zero_merge` applies.
+
 ### A switch for Earn auto-resume (0.44.1-xbt4)
 
 The Earn page has a switch, **Resume Earn automatically after a restart**, on by
@@ -386,7 +409,7 @@ Fail closed: if the filter is down, Jam shows the node as unreachable.
 
 ## Reproducible image
 
-`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt4` from
+`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt5` from
 `git archive` of this repository and of the Jam fork (committed files only),
 with every input pinned (base image digest, Debian snapshot, Node.js sha256,
 `pip --require-hashes`, `npm ci` integrity), `SOURCE_DATE_EPOCH` = the time
@@ -402,7 +425,7 @@ OCI=/tmp/b.tar NO_CACHE=1 xbt-docker/build.sh ../jam-xbt
 # both architectures at once (needs QEMU/binfmt for arm64), as published:
 PLATFORM=linux/amd64,linux/arm64 OCI=/tmp/multi.tar xbt-docker/build.sh ../jam-xbt
 # compare with the registry (the digest of the tag's index):
-docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt4
+docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt5
 ```
 
 Without `OCI` the image is loaded into Docker and `build.sh` prints its id
@@ -423,11 +446,11 @@ git clone https://github.com/joinmarket-ng/joinmarket-ng.git && cd joinmarket-ng
 git -c advice.detachedHead=false checkout 0.44.1
 git rev-parse HEAD   # must print 3dc893bc5a9bb30ae63ffd42c40d7c3456313183
 # (optionally verify the upstream release signatures as in install.sh)
-git diff 0.44.1..v0.44.1-xbt4 # in this repository: the complete XBT patch
-git log --oneline 0.44.1..v0.44.1-xbt4
+git diff 0.44.1..v0.44.1-xbt5 # in this repository: the complete XBT patch
+git log --oneline 0.44.1..v0.44.1-xbt5
 ```
 
-The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt4`;
+The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt5`;
 everything else is upstream byte for byte.
 
 ### How this was tested
