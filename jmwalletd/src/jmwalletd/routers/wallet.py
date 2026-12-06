@@ -36,6 +36,7 @@ from jmwalletd.errors import (
     WalletNotFound,
 )
 from jmwalletd.legacy_schedule import plan_to_legacy_schedule
+from jmwalletd.maker_resume import schedule_maker_resume
 from jmwalletd.models import (
     CreateWalletRequest,
     CreateWalletResponse,
@@ -232,6 +233,7 @@ async def get_session(
     if ws is not None and token_valid:
         resp.schedule = _get_running_tumble_schedule(state)
         resp.nickname = _get_nickname_from_maker(state)
+        resp.maker_auto_resumed = state.maker_running and state.maker_auto_resumed
         taker = state._taker_ref
         resp.broadcast_policy = _broadcast_status_value(
             taker, "last_broadcast_policy", state.last_broadcast_policy
@@ -524,6 +526,10 @@ async def wallet_unlock(
         await _require_tx_monitor_ready(state, lock_on_failure=True)
 
         tokens = state.token_authority.issue(walletname)
+
+        # JoinBlaket: Earn was on for this wallet and nobody pressed Stop, so
+        # it comes back once the wallet sync is done.
+        schedule_maker_resume(state, walletname)
 
     return UnlockWalletResponse(
         walletname=walletname,

@@ -139,6 +139,12 @@ class DaemonState:
         self._maker_task: asyncio.Task[None] | None = None
         self._taker_task: asyncio.Task[None] | None = None
         self._wallet_sync_task: asyncio.Task[None] | None = None
+        # JoinBlaket: automatic Earn (see maker_resume.py). ``maker_stop_requested``
+        # tells the maker's retry loop that Stop was pressed; ``maker_auto_resumed``
+        # says the running maker was started again by an unlock, not by a click.
+        self._maker_resume_task: asyncio.Task[None] | None = None
+        self.maker_stop_requested: bool = False
+        self.maker_auto_resumed: bool = False
 
         # Background transaction monitor: pushes a WebSocket notification for
         # every wallet transaction (deposits, coinjoins, sends), not just
@@ -272,6 +278,12 @@ class DaemonState:
         self._invalidate_ws_clients()
         self.token_authority.reset()
 
+        # A pending automatic Earn start belongs to this session only.
+        if self._maker_resume_task is not None and not self._maker_resume_task.done():
+            self._maker_resume_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._maker_resume_task
+
         # Stop the maker if running.
         if self._maker_ref is not None:
             try:
@@ -353,6 +365,9 @@ class DaemonState:
         self._taker_ref = None
         self._maker_ref = None
         self._maker_task = None
+        self._maker_resume_task = None
+        self.maker_stop_requested = False
+        self.maker_auto_resumed = False
         self._taker_task = None
         self._wallet_sync_task = None
         self._rescan_task = None

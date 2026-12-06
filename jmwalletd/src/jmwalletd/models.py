@@ -160,6 +160,9 @@ class SessionResponse(BaseModel):
     broadcast_policy: str | None = None
     broadcast_method: str | None = None
     broadcast_fallback_reason: str | None = None
+    # JoinBlaket: the running maker was started again by an unlock (Earn was on
+    # before a restart), not by the user. Authenticated sessions only.
+    maker_auto_resumed: bool = False
 
 
 class WalletDisplayEntry(BaseModel):

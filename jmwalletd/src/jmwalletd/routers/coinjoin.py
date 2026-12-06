@@ -31,6 +31,14 @@ from jmwalletd.errors import (
     TransactionFailed,
     WalletNotFound,
 )
+from jmwalletd.maker_resume import (
+    MAKER_RETRY_RESET_AFTER,
+    MakerParams,
+    cancel_maker_resume,
+    clear_maker_wanted,
+    maker_retry_delay,
+    save_maker_wanted,
+)
 from jmwalletd.models import (
     DirectSendRequest,
     DirectSendResponse,
@@ -529,6 +537,134 @@ async def max_coinjoin(
     return MaxCoinjoinResponse.model_validate(estimate.as_dict())
 
 
+def launch_maker(
+    state: DaemonState,
+    ws: Any,
+    generation: int,
+    params: MakerParams,
+    *,
+    mnemonic: str,
+    passphrase: str,
+) -> None:
+    """Start the maker task for the loaded wallet session (no await inside).
+
+    A run that ends with an exception is retried with a growing delay while the
+    same wallet session stays unlocked and Stop was not pressed. During the
+    wait the maker counts as running, so Stop still works.
+    """
+    from jmwalletd._backend import get_backend
+    from jmwalletd.maker_config import build_daemon_maker_config
+    from maker.bot import MakerBot
+
+    state.activate_coinjoin_state(CoinjoinState.MAKER_RUNNING)
+    state.maker_stop_requested = False
+
+    def _session_wants_maker() -> bool:
+        return (
+            state.wallet_generation == generation
+            and state.wallet_loaded
+            and not state.maker_stop_requested
+        )
+
+    async def _run_once() -> None:
+        maker: MakerBot | None = None
+        backend: Any | None = None
+        try:
+            backend = await get_backend(
+                state.data_dir,
+                force_new=True,
+                wallet_service=ws,
+            )
+            if state.wallet_generation != generation:
+                raise InvalidToken("The wallet session has ended.")
+            jm_settings = get_settings()
+            config = build_daemon_maker_config(
+                jm_settings,
+                mnemonic,
+                state.data_dir,
+                offer_type=params.ordertype,
+                min_size=params.minsize,
+                cj_fee_relative=params.cjfee_r,
+                cj_fee_absolute=params.cjfee_a,
+                tx_fee_contribution=params.txfee,
+                passphrase=passphrase,
+            )
+
+            def _publish_maker_nick(_old_nick: str, new_nick: str) -> None:
+                if state.wallet_generation == generation:
+                    state.nickname = new_nick
+                    write_nick_state(state.data_dir, "maker", new_nick)
+
+            maker = MakerBot(
+                wallet=ws,
+                backend=backend,
+                config=config,
+                nick_change_callback=_publish_maker_nick,
+            )
+            state._maker_ref = maker
+            state.nickname = maker.nick
+            write_nick_state(state.data_dir, "maker", maker.nick)
+
+            await maker.start()
+            # NOTE: maker.start() blocks until shutdown (it awaits
+            # asyncio.gather on listen tasks).  The session endpoint
+            # now reads current_offers directly from the maker ref,
+            # so there is nothing to do here.
+        finally:
+            if maker is not None:
+                try:
+                    await maker.stop()
+                except Exception:
+                    logger.error("Error stopping maker after its run ended")
+                    logger.bind(sensitive=True).exception(
+                        "Error stopping maker after its run ended"
+                    )
+            if backend is not None:
+                try:
+                    await backend.close()
+                except Exception:
+                    logger.error("Error closing maker blockchain backend")
+                    logger.bind(sensitive=True).exception("Error closing maker blockchain backend")
+            if state.wallet_generation == generation:
+                state.offer_list = None
+                state.nickname = None
+                state._maker_ref = None
+                remove_nick_state(state.data_dir, "maker")
+
+    async def _run_maker() -> None:
+        loop = asyncio.get_running_loop()
+        attempt = 0
+        try:
+            while True:
+                started = loop.time()
+                try:
+                    await _run_once()
+                    return
+                except Exception:
+                    logger.error("Maker failed")
+                    logger.bind(sensitive=True).exception("Maker failed")
+                if not _session_wants_maker():
+                    return
+                if loop.time() - started >= MAKER_RETRY_RESET_AFTER:
+                    attempt = 0
+                attempt += 1
+                delay = maker_retry_delay(attempt)
+                logger.warning(f"Earn: starting the maker again in {delay:.0f} s (retry {attempt})")
+                await asyncio.sleep(delay)
+                if not _session_wants_maker():
+                    return
+                logger.info(f"Earn: starting the maker again (retry {attempt})")
+        finally:
+            if state.wallet_generation == generation:
+                state.activate_coinjoin_state(CoinjoinState.NOT_RUNNING)
+                state.offer_list = None
+                state.nickname = None
+                state._maker_ref = None
+                state._maker_task = None
+
+    state._maker_task = asyncio.create_task(_run_maker())
+
+
 # ---------------------------------------------------------------------------
 # POST /api/v1/wallet/{walletname}/maker/start
 # ---------------------------------------------------------------------------
@@ -541,7 +677,11 @@ async def start_maker(
     state: DaemonState = Depends(get_daemon_state),
     token: str | None = Depends(get_optional_token),
 ) -> JSONResponse:
-    """Start the yield generator (maker) service."""
+    """Start the yield generator (maker) service.
+
+    JoinBlaket: the offer is saved so that Earn comes back on after a restart
+    once this wallet is unlocked again; only ``maker/stop`` forgets it.
+    """
     ws, generation = require_wallet_session(state, token, walletname)
     if state.coinjoin_state != CoinjoinState.NOT_RUNNING:
         raise ServiceAlreadyStarted("A coinjoin or maker service is already running.")
@@ -550,97 +690,28 @@ async def start_maker(
 
     # Parse maker parameters.
     try:
-        txfee = int(body.txfee)
-        cjfee_a = int(body.cjfee_a)
-        cjfee_r = str(body.cjfee_r)
-        minsize = int(body.minsize)
+        params = MakerParams(
+            ordertype=body.ordertype,
+            minsize=int(body.minsize),
+            cjfee_a=int(body.cjfee_a),
+            cjfee_r=str(body.cjfee_r),
+            txfee=int(body.txfee),
+        )
     except ValueError as exc:
         raise InvalidRequestFormat(f"Invalid maker parameter: {exc}") from exc
 
-    mnemonic = state.wallet_mnemonic
-    passphrase = state.wallet_bip39_passphrase
     # No await from here until the task exists, so a wallet lock either sees it
     # or has already invalidated this request's token.
+    cancel_maker_resume(state)
     try:
-        from jmwalletd._backend import get_backend
-        from jmwalletd.maker_config import build_daemon_maker_config
-        from maker.bot import MakerBot
-
-        state.activate_coinjoin_state(CoinjoinState.MAKER_RUNNING)
-
-        async def _run_maker() -> None:
-            maker: MakerBot | None = None
-            backend: Any | None = None
-            try:
-                backend = await get_backend(
-                    state.data_dir,
-                    force_new=True,
-                    wallet_service=ws,
-                )
-                if state.wallet_generation != generation:
-                    raise InvalidToken("The wallet session has ended.")
-                jm_settings = get_settings()
-                config = build_daemon_maker_config(
-                    jm_settings,
-                    mnemonic,
-                    state.data_dir,
-                    offer_type=body.ordertype,
-                    min_size=minsize,
-                    cj_fee_relative=cjfee_r,
-                    cj_fee_absolute=cjfee_a,
-                    tx_fee_contribution=txfee,
-                    passphrase=passphrase,
-                )
-
-                def _publish_maker_nick(_old_nick: str, new_nick: str) -> None:
-                    if state.wallet_generation == generation:
-                        state.nickname = new_nick
-                        write_nick_state(state.data_dir, "maker", new_nick)
-
-                maker = MakerBot(
-                    wallet=ws,
-                    backend=backend,
-                    config=config,
-                    nick_change_callback=_publish_maker_nick,
-                )
-                state._maker_ref = maker
-                state.nickname = maker.nick
-                write_nick_state(state.data_dir, "maker", maker.nick)
-
-                await maker.start()
-                # NOTE: maker.start() blocks until shutdown (it awaits
-                # asyncio.gather on listen tasks).  The session endpoint
-                # now reads current_offers directly from the maker ref,
-                # so there is nothing to do here.
-            except Exception:
-                logger.error("Maker failed")
-                logger.bind(sensitive=True).exception("Maker failed")
-            finally:
-                if maker is not None:
-                    try:
-                        await maker.stop()
-                    except Exception:
-                        logger.error("Error stopping maker after its run ended")
-                        logger.bind(sensitive=True).exception(
-                            "Error stopping maker after its run ended"
-                        )
-                if backend is not None:
-                    try:
-                        await backend.close()
-                    except Exception:
-                        logger.error("Error closing maker blockchain backend")
-                        logger.bind(sensitive=True).exception(
-                            "Error closing maker blockchain backend"
-                        )
-                if state.wallet_generation == generation:
-                    state.activate_coinjoin_state(CoinjoinState.NOT_RUNNING)
-                    state.offer_list = None
-                    state.nickname = None
-                    state._maker_ref = None
-                    state._maker_task = None
-                    remove_nick_state(state.data_dir, "maker")
-
-        state._maker_task = asyncio.create_task(_run_maker())
+        launch_maker(
+            state,
+            ws,
+            generation,
+            params,
+            mnemonic=state.wallet_mnemonic,
+            passphrase=state.wallet_bip39_passphrase,
+        )
     except ImportError:
         state.activate_coinjoin_state(CoinjoinState.NOT_RUNNING)
         raise BackendNotReady("Maker module not available.") from None
@@ -648,6 +719,8 @@ async def start_maker(
         state.activate_coinjoin_state(CoinjoinState.NOT_RUNNING)
         raise BackendNotReady(str(exc)) from exc
 
+    state.maker_auto_resumed = False
+    save_maker_wanted(state.data_dir, walletname, params)
     return JSONResponse(content={}, status_code=202)
 
 
@@ -662,11 +735,18 @@ async def stop_maker(
     state: DaemonState = Depends(get_daemon_state),
     token: str | None = Depends(get_optional_token),
 ) -> JSONResponse:
-    """Stop the yield generator (maker) service."""
+    """Stop the yield generator (maker) service.
+
+    JoinBlaket: this is the only place that forgets the saved Earn state.
+    """
     require_wallet_session(state, token, walletname)
+    clear_maker_wanted(state.data_dir)
+    cancel_maker_resume(state)
+    state.maker_auto_resumed = False
     if not state.maker_running:
         raise ServiceNotStarted()
 
+    state.maker_stop_requested = True
     maker = state._maker_ref
     task = state._maker_task
     if maker is not None:
