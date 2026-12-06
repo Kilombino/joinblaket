@@ -36,6 +36,7 @@ from jmwalletd.maker_resume import (
     MakerParams,
     cancel_maker_resume,
     clear_maker_wanted,
+    load_auto_resume,
     maker_retry_delay,
     save_maker_wanted,
 )
@@ -645,13 +646,16 @@ def launch_maker(
                     logger.bind(sensitive=True).exception("Maker failed")
                 if not _session_wants_maker():
                     return
+                if not load_auto_resume(state.data_dir):
+                    logger.info("Earn: automatic resume is off, so the maker is not retried")
+                    return
                 if loop.time() - started >= MAKER_RETRY_RESET_AFTER:
                     attempt = 0
                 attempt += 1
                 delay = maker_retry_delay(attempt)
                 logger.warning(f"Earn: starting the maker again in {delay:.0f} s (retry {attempt})")
                 await asyncio.sleep(delay)
-                if not _session_wants_maker():
+                if not _session_wants_maker() or not load_auto_resume(state.data_dir):
                     return
                 logger.info(f"Earn: starting the maker again (retry {attempt})")
         finally:

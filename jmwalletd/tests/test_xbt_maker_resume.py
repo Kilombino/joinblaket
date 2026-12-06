@@ -379,3 +379,99 @@ class TestResume:
         state.activate_coinjoin_state(CoinjoinState.NOT_RUNNING)
         body = app_with_wallet.get("/api/v1/session", headers=_auth(auth_token)).json()
         assert body["maker_auto_resumed"] is False
+
+
+# ---------------------------------------------------------------------------
+# The Earn auto-resume switch (default on; off = upstream behaviour)
+# ---------------------------------------------------------------------------
+
+
+class TestAutoResumeSwitch:
+    def test_default_on_and_persisted_private(self, tmp_path: Path) -> None:
+        assert maker_resume.load_auto_resume(tmp_path) is True
+        maker_resume.save_auto_resume(tmp_path, False)
+        path = tmp_path / maker_resume.MAKER_RESUME_PREF_FILE
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert maker_resume.load_auto_resume(tmp_path) is False
+        maker_resume.save_auto_resume(tmp_path, True)
+        assert maker_resume.load_auto_resume(tmp_path) is True
+
+    @pytest.mark.parametrize("content", ["", "{", "[]", '{"enabled": "no"}', "{}"])
+    def test_bad_file_counts_as_on(self, tmp_path: Path, content: str) -> None:
+        (tmp_path / maker_resume.MAKER_RESUME_PREF_FILE).write_text(content)
+        assert maker_resume.load_auto_resume(tmp_path) is True
+
+    def test_endpoint(self, app_with_wallet: TestClient, auth_token: str) -> None:
+        state = coinjoin_router.get_daemon_state()
+        url = "/api/v1/xbt/maker-resume"
+        assert app_with_wallet.get(url).status_code == 401
+        assert app_with_wallet.post(url, json={"enabled": False}).status_code == 401
+        assert app_with_wallet.get(url, headers=_auth(auth_token)).json() == {"enabled": True}
+        resp = app_with_wallet.post(url, json={"enabled": False}, headers=_auth(auth_token))
+        assert resp.status_code == 200
+        assert resp.json() == {"enabled": False}
+        assert app_with_wallet.get(url, headers=_auth(auth_token)).json() == {"enabled": False}
+        assert maker_resume.load_auto_resume(state.data_dir) is False
+        bad = app_with_wallet.post(url, json={"enabled": "maybe"}, headers=_auth(auth_token))
+        assert bad.status_code == 422
+
+    async def test_off_means_no_resume_on_unlock(
+        self, daemon_state_with_wallet: DaemonState
+    ) -> None:
+        state = daemon_state_with_wallet
+        save_maker_wanted(state.data_dir, WALLET, PARAMS)
+        maker_resume.save_auto_resume(state.data_dir, False)
+        assert schedule_maker_resume(state, WALLET) is None
+        # The saved offer stays, so turning it back on works next time.
+        assert load_maker_wanted(state.data_dir) is not None
+
+    async def test_switching_off_drops_a_waiting_start(
+        self, daemon_state_with_wallet: DaemonState, auth_token: str
+    ) -> None:
+        from jmwalletd.routers.xbt_maker_resume import MakerResumeSetting, set_maker_resume
+
+        state = daemon_state_with_wallet
+        save_maker_wanted(state.data_dir, WALLET, PARAMS)
+        gate = asyncio.Event()
+        state._wallet_sync_task = asyncio.create_task(gate.wait())
+        launch = MagicMock()
+        with patch.object(coinjoin_router, "launch_maker", launch):
+            task = schedule_maker_resume(state, WALLET)
+            assert task is not None
+            await set_maker_resume(MakerResumeSetting(enabled=False), {}, state)
+            gate.set()
+            await asyncio.sleep(0.05)
+            assert task.done()
+        launch.assert_not_called()
+        state._wallet_sync_task = None
+
+    async def test_off_means_no_retry(
+        self, daemon_state_with_wallet: DaemonState, maker_mocks: Any
+    ) -> None:
+        state = daemon_state_with_wallet
+        maker, _, _ = maker_mocks
+        maker.start.side_effect = RuntimeError("boom")
+        maker_resume.save_auto_resume(state.data_dir, False)
+        delay = MagicMock(return_value=0.0)
+        with patch.object(coinjoin_router, "maker_retry_delay", delay):
+            _launch(state)
+            assert state._maker_task is not None
+            await asyncio.wait_for(state._maker_task, 2)
+        delay.assert_not_called()
+        assert maker.start.await_count == 1
+        assert state.coinjoin_state == CoinjoinState.NOT_RUNNING
+
+    async def test_switched_off_during_backoff(
+        self, daemon_state_with_wallet: DaemonState, maker_mocks: Any
+    ) -> None:
+        state = daemon_state_with_wallet
+        maker, _, _ = maker_mocks
+        maker.start.side_effect = RuntimeError("boom")
+        with patch.object(coinjoin_router, "maker_retry_delay", return_value=0.1):
+            _launch(state)
+            await _wait_for(lambda: maker.start.await_count >= 1)
+            maker_resume.save_auto_resume(state.data_dir, False)
+            assert state._maker_task is not None
+            await asyncio.wait_for(state._maker_task, 2)
+        assert maker.start.await_count == 1
+        assert state.coinjoin_state == CoinjoinState.NOT_RUNNING

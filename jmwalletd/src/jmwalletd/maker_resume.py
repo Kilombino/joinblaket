@@ -10,6 +10,10 @@ its fidelity bond). No password or seed is ever written.
 
 While the wallet stays unlocked and nobody pressed Stop, a maker run that ends
 with an exception is retried with a growing delay (see ``maker_retry_delay``).
+
+Both are on by default and can be switched off from Jam's Earn page (the
+preference lives in ``<data_dir>/xbt-maker-resume.json``). Off means upstream
+behaviour: no start on unlock and no retry after a failure.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ if TYPE_CHECKING:
     from jmwalletd.state import DaemonState
 
 MAKER_WANTED_FILE = "xbt-maker-wanted.json"
+MAKER_RESUME_PREF_FILE = "xbt-maker-resume.json"
 
 # Delay before each retry of a failed maker run; the last value repeats.
 MAKER_RETRY_DELAYS: tuple[float, ...] = (30.0, 60.0, 120.0, 240.0, 480.0, 600.0)
@@ -109,6 +114,30 @@ def load_maker_wanted(data_dir: Path) -> MakerWanted | None:
         return None
 
 
+def load_auto_resume(data_dir: Path) -> bool:
+    """Whether Earn comes back by itself (default on; a bad file counts as on)."""
+    try:
+        data = json.loads((Path(data_dir) / MAKER_RESUME_PREF_FILE).read_text())
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError) as e:
+        logger.warning(f"Ignoring an unreadable Earn auto-resume setting: {e}")
+        return True
+    enabled = data.get("enabled") if isinstance(data, dict) else None
+    return enabled if isinstance(enabled, bool) else True
+
+
+def save_auto_resume(data_dir: Path, enabled: bool) -> None:
+    """Save the Earn auto-resume preference (atomic write, mode 600)."""
+    path = Path(data_dir) / MAKER_RESUME_PREF_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"version": 1, "enabled": enabled}, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
 def cancel_maker_resume(state: DaemonState) -> None:
     """Drop a pending automatic start (no await, safe from any handler)."""
     task = state._maker_resume_task
@@ -121,6 +150,9 @@ def schedule_maker_resume(state: DaemonState, walletname: str) -> asyncio.Task[N
     """After an unlock, start the maker again if Earn was on for this wallet."""
     wanted = load_maker_wanted(state.data_dir)
     if wanted is None or wanted.wallet != walletname:
+        return None
+    if not load_auto_resume(state.data_dir):
+        logger.info("Earn was on before, but automatic resume is off: not starting it")
         return None
     cancel_maker_resume(state)
     task = asyncio.create_task(_resume_maker(state, walletname, state.wallet_generation))
@@ -149,6 +181,8 @@ async def _resume_maker(state: DaemonState, walletname: str, generation: int) ->
     wanted = load_maker_wanted(state.data_dir)
     if wanted is None or wanted.wallet != walletname:
         return  # stopped by the user in the meantime
+    if not load_auto_resume(state.data_dir):
+        return  # switched off in the meantime
     if state.coinjoin_state != CoinjoinState.NOT_RUNNING:
         logger.info("Earn not resumed: another service is already running")
         return
