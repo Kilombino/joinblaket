@@ -31,6 +31,7 @@ from jmwalletd.errors import (
     TransactionFailed,
     WalletNotFound,
 )
+from jmwalletd.maker_md0 import load_md0_merge
 from jmwalletd.maker_resume import (
     MAKER_RETRY_RESET_AFTER,
     MakerParams,
@@ -589,6 +590,8 @@ def launch_maker(
                 cj_fee_absolute=params.cjfee_a,
                 tx_fee_contribution=params.txfee,
                 passphrase=passphrase,
+                # Jam's "combine jar 0 deposits" switch, read at every (re)start.
+                allow_mixdepth_zero_merge=load_md0_merge(state.data_dir),
             )
 
             def _publish_maker_nick(_old_nick: str, new_nick: str) -> None:
