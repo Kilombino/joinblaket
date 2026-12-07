@@ -137,6 +137,20 @@ set it, all with a bot token from @BotFather and the chat id:
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
 
+### A new maker shows with its bond at once, cj-out shown once (0.44.1-xbt6)
+
+* A maker's public offer carries no fidelity bond proof (the proof is signed
+  for one recipient), so the orderbook watcher learns the bond from the
+  maker's reply to `!orderbook`, which it sends when it sees a new peer. That
+  request waited up to 60 s after the previous one (since 0.44.1-xbt2 it is
+  deferred, not dropped). A new peer that announces an offer is now asked
+  with a 15 s window instead, above the makers' own limit of one `!orderbook`
+  answer per requester every 10 s, so a maker that just started shows with
+  its bond within seconds. Other new peers (takers) keep the 60 s window.
+* Jam: the Jar UTXO list showed `cj-out` twice when a coin's label (rebuilt
+  from the history right after the first sync) equals its address status; it
+  is shown once ([#2](https://github.com/Kilombino/joinblaket/issues/2)).
+
 ### Combining jar 0 deposits (0.44.1-xbt5)
 
 Upstream lets a CoinJoin use only **one deposit** from jar 0 (Apricot,
@@ -409,7 +423,7 @@ Fail closed: if the filter is down, Jam shows the node as unreachable.
 
 ## Reproducible image
 
-`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt5` from
+`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt6` from
 `git archive` of this repository and of the Jam fork (committed files only),
 with every input pinned (base image digest, Debian snapshot, Node.js sha256,
 `pip --require-hashes`, `npm ci` integrity), `SOURCE_DATE_EPOCH` = the time
@@ -425,7 +439,7 @@ OCI=/tmp/b.tar NO_CACHE=1 xbt-docker/build.sh ../jam-xbt
 # both architectures at once (needs QEMU/binfmt for arm64), as published:
 PLATFORM=linux/amd64,linux/arm64 OCI=/tmp/multi.tar xbt-docker/build.sh ../jam-xbt
 # compare with the registry (the digest of the tag's index):
-docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt5
+docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt6
 ```
 
 Without `OCI` the image is loaded into Docker and `build.sh` prints its id
@@ -446,11 +460,11 @@ git clone https://github.com/joinmarket-ng/joinmarket-ng.git && cd joinmarket-ng
 git -c advice.detachedHead=false checkout 0.44.1
 git rev-parse HEAD   # must print 3dc893bc5a9bb30ae63ffd42c40d7c3456313183
 # (optionally verify the upstream release signatures as in install.sh)
-git diff 0.44.1..v0.44.1-xbt5 # in this repository: the complete XBT patch
-git log --oneline 0.44.1..v0.44.1-xbt5
+git diff 0.44.1..v0.44.1-xbt6 # in this repository: the complete XBT patch
+git log --oneline 0.44.1..v0.44.1-xbt6
 ```
 
-The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt5`;
+The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt6`;
 everything else is upstream byte for byte.
 
 ### How this was tested
