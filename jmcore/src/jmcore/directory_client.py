@@ -69,6 +69,12 @@ from jmcore.tasks import spawn_task
 
 # Minimum seconds between !orderbook requests triggered by new peers.
 NEW_PEER_ORDERBOOK_MIN_INTERVAL = 60.0
+# Shorter window when the new peer is a maker announcing an offer: its public
+# announcement carries no fidelity bond proof, so the request is what shows its
+# bond. Kept above the makers' per-requester !orderbook limit (10 s), so the
+# request is never counted as a violation.
+NEW_MAKER_ORDERBOOK_MIN_INTERVAL = 15.0
+_OFFER_COMMANDS = ("sw0absoffer", "sw0reloffer", "swabsoffer", "swreloffer")
 
 
 class OfferWithTimestamp:
@@ -328,6 +334,7 @@ class DirectoryClient:
         # announcements carry no fidelity bond proof (it is per-recipient), so
         # until we ask, a new maker's offer shows without its bond.
         self._new_peer_orderbook_pending = False
+        self._new_peer_orderbook_interval = NEW_PEER_ORDERBOOK_MIN_INTERVAL
         self._last_orderbook_request_failed = False
         self.neutrino_compat = neutrino_compat
         self.nick_auth_mode = nick_auth_mode
@@ -1736,6 +1743,7 @@ class DirectoryClient:
 
         self.last_orderbook_request_time = time.monotonic()
         self._new_peer_orderbook_pending = False
+        self._new_peer_orderbook_interval = NEW_PEER_ORDERBOOK_MIN_INTERVAL
         pubmsg = {
             "type": MessageType.PUBMSG.value,
             "line": f"{self.nick}!PUBLIC!orderbook",
@@ -1751,6 +1759,44 @@ class DirectoryClient:
         self._last_orderbook_request_failed = False
         logger.debug("Sent !orderbook request to get current offers")
         return True
+
+    def _new_peer_orderbook_request_due(self, current_time: float) -> bool:
+        """Return whether a deferred new-peer !orderbook request may go out now."""
+        return (
+            self._new_peer_orderbook_pending
+            and current_time - self.last_orderbook_request_time > self._new_peer_orderbook_interval
+        )
+
+    async def _request_orderbook_for_new_peer(
+        self,
+        from_nick: str,
+        to_nick: str,
+        rest: str,
+        msg_type: str | None,
+        current_time: float,
+    ) -> None:
+        """Ask for the orderbook after seeing a new peer, or defer the request.
+
+        A new maker announcing an offer gets the shorter window, so its bond
+        (only sent in reply to !orderbook) shows right away.
+        """
+        interval = (
+            NEW_MAKER_ORDERBOOK_MIN_INTERVAL
+            if msg_type == MessageType.PUBMSG.value
+            and to_nick == "PUBLIC"
+            and rest.startswith(_OFFER_COMMANDS)
+            else NEW_PEER_ORDERBOOK_MIN_INTERVAL
+        )
+        if current_time - self.last_orderbook_request_time > interval:
+            if await self._send_orderbook_request():
+                logger.bind(sensitive=True).debug(
+                    f"Sent !orderbook request for new peer {from_nick}"
+                )
+            return
+        if self._new_peer_orderbook_pending:
+            interval = min(interval, self._new_peer_orderbook_interval)
+        self._new_peer_orderbook_pending = True
+        self._new_peer_orderbook_interval = interval
 
     async def listen_continuously(self, request_orderbook: bool = True) -> None:
         """
@@ -1803,11 +1849,9 @@ class DirectoryClient:
             try:
                 if request_orderbook:
                     current_time = time.monotonic()
-                    if self._orderbook_request_due(current_time) or (
-                        self._new_peer_orderbook_pending
-                        and current_time - self.last_orderbook_request_time
-                        > NEW_PEER_ORDERBOOK_MIN_INTERVAL
-                    ):
+                    if self._orderbook_request_due(
+                        current_time
+                    ) or self._new_peer_orderbook_request_due(current_time):
                         await self._send_orderbook_request()
 
                 # First check if we have buffered messages from previous operations
@@ -1907,17 +1951,9 @@ class DirectoryClient:
                                     # Request orderbook from new peer (rate-limited;
                                     # within the window, deferred rather than dropped)
                                     if request_orderbook:
-                                        if (
-                                            current_time - self.last_orderbook_request_time
-                                            > NEW_PEER_ORDERBOOK_MIN_INTERVAL
-                                        ):
-                                            if await self._send_orderbook_request():
-                                                logger.bind(sensitive=True).debug(
-                                                    "Sent !orderbook request for new peer "
-                                                    f"{from_nick}"
-                                                )
-                                        else:
-                                            self._new_peer_orderbook_pending = True
+                                        await self._request_orderbook_for_new_peer(
+                                            from_nick, to_nick, rest, msg_type, current_time
+                                        )
 
                                 if msg_type == MessageType.PUBMSG.value and to_nick == "PUBLIC":
                                     self._handle_public_offer_cancellation(rest, from_nick)

@@ -1533,13 +1533,11 @@ async def test_listen_continuously_uses_refresh_interval_after_caching_offer() -
     assert client.last_orderbook_request_time == 1_900.0
 
 
-@pytest.mark.asyncio
-async def test_new_peer_within_rate_limit_gets_deferred_orderbook_request() -> None:
-    """A maker that appears soon after our !orderbook is asked once the window passes.
+async def _orderbook_sends_for(events: list[tuple[float, dict[str, Any] | None]]) -> list[float]:
+    """Run listen_continuously over timed messages; return when !orderbook went out.
 
-    Its public announcement carries no fidelity bond proof; only the reply to
-    !orderbook does. Dropping the request left the offer without its bond until
-    the 30-minute refresh (seen as bond value 0 right after starting a maker).
+    Each event moves the clock to its time and delivers its message (None means
+    a receive timeout). The first request is the one sent at startup (t=0).
     """
     client = DirectoryClient("host", 1234, "mainnet")
     client.connection = AsyncMock()
@@ -1551,31 +1549,80 @@ async def test_new_peer_within_rate_limit_gets_deferred_orderbook_request() -> N
         sends_at.append(clock["now"])
 
     client.connection.send.side_effect = send
-    receive_calls = 0
+    pending = list(events)
 
     async def receive() -> bytes:
-        nonlocal receive_calls
-        receive_calls += 1
-        if receive_calls == 1:
-            clock["now"] = 30.0  # new maker announces 30 s after our request
-            return json.dumps(_make_offer_msg()).encode("utf-8")
-        if receive_calls == 2:
-            clock["now"] = 59.0  # still inside the window: nothing sent
-        elif receive_calls == 3:
-            clock["now"] = 61.0  # window passed: the deferred request goes out
-        elif receive_calls == 4:
-            clock["now"] = 130.0  # and only once
-        else:
+        if not pending:
             client.stop()
-        raise TimeoutError()
+            raise TimeoutError()
+        clock["now"], message = pending.pop(0)
+        if message is None:
+            raise TimeoutError()
+        return json.dumps(message).encode("utf-8")
 
     client.connection.receive.side_effect = receive
 
     with patch("jmcore.directory_client.time.monotonic", side_effect=lambda: clock["now"]):
         await client.listen_continuously()
 
-    assert sends_at == [0.0, 61.0]
     assert client._new_peer_orderbook_pending is False
+    return sends_at
+
+
+def _taker_orderbook_msg(nick: str = VALID_MAKER_NICKS[1]) -> dict[str, Any]:
+    """A new peer that is not announcing an offer (a taker asking for the book)."""
+    return {"type": MessageType.PUBMSG.value, "line": f"{nick}!PUBLIC!orderbook"}
+
+
+@pytest.mark.asyncio
+async def test_new_peer_within_rate_limit_gets_deferred_orderbook_request() -> None:
+    """A new peer that is not a maker is asked once the 60 s window passes, and only once."""
+    sends_at = await _orderbook_sends_for(
+        [(30.0, _taker_orderbook_msg()), (59.0, None), (61.0, None), (130.0, None)]
+    )
+    assert sends_at == [0.0, 61.0]
+
+
+@pytest.mark.asyncio
+async def test_new_maker_offer_gets_orderbook_request_right_away() -> None:
+    """A maker announcing an offer for the first time is asked at once.
+
+    Its public announcement carries no fidelity bond proof; only the reply to
+    !orderbook does. With the 60 s window a maker that started soon after the
+    orderbook watcher showed without its bond for up to a minute.
+    """
+    sends_at = await _orderbook_sends_for(
+        [(30.0, _make_offer_msg()), (59.0, None), (61.0, None), (130.0, None)]
+    )
+    assert sends_at == [0.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_new_maker_offer_respects_makers_per_requester_limit() -> None:
+    """Right after a request, a new maker's request waits 15 s, above the makers' 10 s limit."""
+    sends_at = await _orderbook_sends_for(
+        [(5.0, _make_offer_msg()), (14.0, None), (16.0, None), (40.0, None)]
+    )
+    assert sends_at == [0.0, 16.0]
+
+
+@pytest.mark.asyncio
+async def test_new_maker_offer_shortens_a_pending_new_peer_request() -> None:
+    """A deferred 60 s request becomes a 15 s one when a new maker shows up meanwhile."""
+    sends_at = await _orderbook_sends_for(
+        [
+            (5.0, _taker_orderbook_msg()),
+            (10.0, _make_offer_msg()),
+            (14.0, None),
+            (16.0, None),
+            (70.0, _taker_orderbook_msg(VALID_MAKER_NICKS[2])),
+            (75.0, None),
+            (77.0, None),
+            (200.0, None),
+        ]
+    )
+    # and once sent, the window is the full 60 s again for a non-maker peer
+    assert sends_at == [0.0, 16.0, 77.0]
 
 
 def test_orderbook_request_returns_to_zero_offer_interval_after_cache_is_emptied() -> None:
