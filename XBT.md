@@ -63,6 +63,7 @@ directory_servers = [                       # REQUIRED: BLAKE2b directories only
   "f3tfzgk5ilwfapx427yx5ckeh7ptuvskfxnfnicfo747jyq5mgzdtvad.onion:5222",
   "xgn4ctdotf6w5tnnqg6revvfyzgxkthbzy25zqxyowhv2cmtuqegwuyd.onion:5222",
   "ftow7ou2tnxuiowxtva4elpuebzk2vq5cbvj4gqdnbzx6wy2x7awekid.onion:5222",
+  "xusgpbydxlylfyssresdvkqubiycknkpfq7comz6waw3tlizuwjo2uyd.onion:5222",
 ]
 
 [tor]
@@ -77,13 +78,14 @@ socks_port = 9050
 
 Running a BLAKE2b directory: `jm-directory-server` with `network = "mainnet"`
 answers only `"xbt"` handshakes. There is no built-in list in the code; the
-Docker image (`xbt-docker/`) defaults to three BLAKE2b directories:
-ours, `f3tfzgk5ilwfapx427yx5ckeh7ptuvskfxnfnicfo747jyq5mgzdtvad.onion:5222`, and two run by trusted operators,
-`xgn4ctdotf6w5tnnqg6revvfyzgxkthbzy25zqxyowhv2cmtuqegwuyd.onion:5222` and
-`ftow7ou2tnxuiowxtva4elpuebzk2vq5cbvj4gqdnbzx6wy2x7awekid.onion:5222`
+Docker image (`xbt-docker/`) defaults to four BLAKE2b directories:
+ours, `f3tfzgk5ilwfapx427yx5ckeh7ptuvskfxnfnicfo747jyq5mgzdtvad.onion:5222`, and three run by trusted operators,
+`xgn4ctdotf6w5tnnqg6revvfyzgxkthbzy25zqxyowhv2cmtuqegwuyd.onion:5222`,
+`ftow7ou2tnxuiowxtva4elpuebzk2vq5cbvj4gqdnbzx6wy2x7awekid.onion:5222` and
+`xusgpbydxlylfyssresdvkqubiycknkpfq7comz6waw3tlizuwjo2uyd.onion:5222`
 (each one's nick-auth directory id: its own `host:port`). A maker and a taker
 only see each other on a directory they both use, so a maker should announce
-on all three; a taker that lists all three still works if one is down. The image also makes takers use only makers with a
+on all four; a taker that lists all four still works if one is down. The image also makes takers use only makers with a
 fidelity bond: `bondless_makers_allowance = 0`, which in this build removes
 every bondless offer before selection (no fallback; the CoinJoin fails with
 "Not enough makers with a fidelity bond"), plus
@@ -136,6 +138,16 @@ set it, all with a bot token from @BotFather and the chat id:
   or the same two lines in `/data/telegram.env`.
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
+
+### A fourth directory (0.44.1-xbt7)
+
+* The image now lists four BLAKE2b directories: ours, the two run by trusted
+  operators since 0.43.0-xbt9, and
+  `xusgpbydxlylfyssresdvkqubiycknkpfq7comz6waw3tlizuwjo2uyd.onion:5222`, run
+  by a community member. Its nick-auth directory id is its own `host:port`, as
+  for the others, so `require_verified` accepts it. A maker and a taker only
+  see each other on a directory they share: makers should announce on all
+  four. Only defaults and docs changed; no code changed.
 
 ### A new maker shows with its bond at once, cj-out shown once (0.44.1-xbt6)
 
@@ -423,7 +435,7 @@ Fail closed: if the filter is down, Jam shows the node as unreachable.
 
 ## Reproducible image
 
-`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt6` from
+`xbt-docker/build.sh` builds `ghcr.io/kilombino/jam-xbt:0.44.1-xbt7` from
 `git archive` of this repository and of the Jam fork (committed files only),
 with every input pinned (base image digest, Debian snapshot, Node.js sha256,
 `pip --require-hashes`, `npm ci` integrity), `SOURCE_DATE_EPOCH` = the time
@@ -439,7 +451,7 @@ OCI=/tmp/b.tar NO_CACHE=1 xbt-docker/build.sh ../jam-xbt
 # both architectures at once (needs QEMU/binfmt for arm64), as published:
 PLATFORM=linux/amd64,linux/arm64 OCI=/tmp/multi.tar xbt-docker/build.sh ../jam-xbt
 # compare with the registry (the digest of the tag's index):
-docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt6
+docker buildx imagetools inspect ghcr.io/kilombino/jam-xbt:0.44.1-xbt7
 ```
 
 Without `OCI` the image is loaded into Docker and `build.sh` prints its id
@@ -460,11 +472,11 @@ git clone https://github.com/joinmarket-ng/joinmarket-ng.git && cd joinmarket-ng
 git -c advice.detachedHead=false checkout 0.44.1
 git rev-parse HEAD   # must print 3dc893bc5a9bb30ae63ffd42c40d7c3456313183
 # (optionally verify the upstream release signatures as in install.sh)
-git diff 0.44.1..v0.44.1-xbt6 # in this repository: the complete XBT patch
-git log --oneline 0.44.1..v0.44.1-xbt6
+git diff 0.44.1..v0.44.1-xbt7 # in this repository: the complete XBT patch
+git log --oneline 0.44.1..v0.44.1-xbt7
 ```
 
-The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt6`;
+The patch only touches the files listed by `git diff --stat 0.44.1..v0.44.1-xbt7`;
 everything else is upstream byte for byte.
 
 ### How this was tested

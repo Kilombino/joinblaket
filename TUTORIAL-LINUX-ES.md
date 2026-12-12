@@ -16,14 +16,14 @@ Bitcoin BLAKE2b (BTC).
 **Opción A: descargarla.**
 
 ```sh
-docker pull ghcr.io/kilombino/jam-xbt:0.44.1-xbt6
-docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/kilombino/jam-xbt:0.44.1-xbt6
+docker pull ghcr.io/kilombino/jam-xbt:0.44.1-xbt7
+docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/kilombino/jam-xbt:0.44.1-xbt7
 ```
 
 La segunda línea muestra un `sha256:…`. Tiene que ser **igual** a este:
 
 ```
-sha256:3c9bc4a19bf2ba2a8c516c80fc62f7bb7298d396739efcecad57f6fc1e5a7494
+sha256:(pendiente)
 ```
 
 Si no coincide, no sigas.
@@ -31,7 +31,7 @@ Si no coincide, no sigas.
 **Opción B: compilarla tú.** Necesitas `git`.
 
 ```sh
-git clone -b v0.44.1-xbt6 https://github.com/Kilombino/joinblaket.git
+git clone -b v0.44.1-xbt7 https://github.com/Kilombino/joinblaket.git
 git clone -b v2.0.0-beta.4-xbt14 https://github.com/Kilombino/jam.git jam-xbt
 cd joinblaket
 JAM_REF=v2.0.0-beta.4-xbt14 xbt-docker/build.sh ../jam-xbt
@@ -70,7 +70,7 @@ docker run -d --name jam-xbt --restart always \
   -e BITCOIN_RPC_URL=http://host.docker.internal:8332 \
   -e BITCOIN_RPC_USER=TU_USUARIO \
   -e BITCOIN_RPC_PASS=TU_CONTRASEÑA \
-  ghcr.io/kilombino/jam-xbt:0.44.1-xbt6
+  ghcr.io/kilombino/jam-xbt:0.44.1-xbt7
 ```
 
 **No uses `--network host`**: así solo sale de la caja la página de Jam, y
@@ -197,14 +197,15 @@ Los bonos se crean con la cartera de Jam (firma 0x21, como todo).
   con cualquier otro.
 - Todas las firmas usan **0x21**: así tus transacciones no se pueden
   repetir en la cadena SHA-256.
-- Hay tres directorios BLAKE2b (por Tor, dentro del contenedor): el
+- Hay cuatro directorios BLAKE2b (por Tor, dentro del contenedor): el
   nuestro, `f3tfzgk5ilwfapx427yx5ckeh7ptuvskfxnfnicfo747jyq5mgzdtvad.onion:5222`,
-  y dos de operadores de confianza,
-  `xgn4ctdotf6w5tnnqg6revvfyzgxkthbzy25zqxyowhv2cmtuqegwuyd.onion:5222` y
-  `ftow7ou2tnxuiowxtva4elpuebzk2vq5cbvj4gqdnbzx6wy2x7awekid.onion:5222`.
-  Jam usa los tres: si uno se cae, el mercado sigue en los otros. Un maker
+  y tres de operadores de confianza,
+  `xgn4ctdotf6w5tnnqg6revvfyzgxkthbzy25zqxyowhv2cmtuqegwuyd.onion:5222`,
+  `ftow7ou2tnxuiowxtva4elpuebzk2vq5cbvj4gqdnbzx6wy2x7awekid.onion:5222` y
+  `xusgpbydxlylfyssresdvkqubiycknkpfq7comz6waw3tlizuwjo2uyd.onion:5222`.
+  Jam usa los cuatro: si uno se cae, el mercado sigue en los otros. Un maker
   y un taker solo se ven en un directorio que compartan, así que si tienes
-  un maker configurado a mano, anúncialo en los tres.
+  un maker configurado a mano, anúncialo en los cuatro.
 - Jam solo escucha en este ordenador (`127.0.0.1`). No abras el puerto 28183
   a Internet ni arranques el contenedor con `--network host`.
 - Jam solo habla con directorios que demuestran quiénes son (autenticación

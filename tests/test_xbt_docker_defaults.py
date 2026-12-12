@@ -26,9 +26,9 @@ def test_image_keeps_bonded_only_makers() -> None:
 
 
 def test_image_directories_all_nick_verified() -> None:
-    # 0.43.0-xbt9: three JoinBlaket directories. Each one must have its
-    # nick-auth id (its own lowercase onion:5222), or require_verified
-    # would refuse it.
+    # 0.43.0-xbt9: three JoinBlaket directories; 0.44.1-xbt7: four. Each
+    # one must have its nick-auth id (its own lowercase onion:5222), or
+    # require_verified would refuse it.
     import json
 
     from jmcore.settings import NetworkSettings
@@ -40,8 +40,10 @@ def test_image_directories_all_nick_verified() -> None:
         nick_auth_directory_ids=ids,
     )
     servers = config.directory_servers
-    assert len(servers) == len(set(servers)) == 3
+    assert len(servers) == len(set(servers)) == 4
     assert servers[0].startswith("f3tfzgk5")
+    community = "xusgpbydxlylfyssresdvkqubiycknkpfq7comz6waw3tlizuwjo2uyd.onion:5222"
+    assert community in servers
     assert set(servers) == set(config.nick_auth_directory_ids)
     for server in servers:
         assert server == server.lower() and server.endswith(".onion:5222")
