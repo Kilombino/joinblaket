@@ -203,6 +203,9 @@ class CoinJoinSession:
         # The owner adds these nicks to the persistent ignored-maker set after
         # the round fails; replacing them here would invalidate the transaction.
         self.failed_signer_nicks: set[str] = set()
+        # Subset of failed_signer_nicks that sent no (or too few, all valid) !sig
+        # messages. A relay can provoke silence, so the owner must not persist them.
+        self.silent_signer_nicks: set[str] = set()
         # Makers that answered !tx with an explicit protocol error, such as a
         # minimum miner fee policy rejection. Declining is honest behaviour, so
         # these nicks are kept out of the persistent ignored-maker set.
@@ -220,6 +223,9 @@ class CoinJoinSession:
         # build time we re-use this exact number to keep the actual fee in line
         # with what was budgeted (avoids residual fee issues).
         self._sweep_tx_fee_budget: int = 0
+
+        # Extra vbytes of the CoinJoin destination over a P2WPKH output.
+        self.destination_extra_vsize: int = 0
 
         # E2E encryption session used for maker communication.
         self.crypto_session: CryptoSession | None = None
@@ -250,6 +256,10 @@ class CoinJoinSession:
             equalize_cj_fees=self.config.equalize_cj_fees,
         )
 
+    def estimate_vsize(self, num_inputs: int, num_outputs: int) -> int:
+        """Estimate a P2WPKH CoinJoin with the destination output at its real size."""
+        return estimate_p2wpkh_vsize(num_inputs, num_outputs) + self.destination_extra_vsize
+
     def reset(self) -> None:
         """Reset transient session state to a fresh state."""
         if self.reserved_inputs:
@@ -279,12 +289,14 @@ class CoinJoinSession:
         self.last_failure_code = None
         self.last_failure_params = {}
         self.failed_signer_nicks = set()
+        self.silent_signer_nicks = set()
         self.declined_signer_nicks = set()
         self.conflicting_input_nicks = set()
         self.cj_destination = ""
         self.cj_destination_is_internal = False
         self.taker_change_address = ""
         self._sweep_tx_fee_budget = 0
+        self.destination_extra_vsize = 0
         self.crypto_session = None
         self._fee_rate = None
         self._randomized_fee_rate = None
@@ -454,7 +466,9 @@ class CoinJoinSession:
             del self.maker_sessions[nick]
         return dropped
 
-    def process_pubkey_response(self, nick: str, response_data: str) -> bool:
+    def process_pubkey_response(
+        self, nick: str, response_data: str, connection_token: object | None = None
+    ) -> bool:
         """Parse a maker's !pubkey payload and set up its encryption session.
 
         Payload format: ``<nacl_pubkey_hex> [features=<comma-separated>]
@@ -484,6 +498,7 @@ class CoinJoinSession:
         nacl_pubkey = fields[0]
         session.pubkey = nacl_pubkey
         session.pubkey_extended = len(fields) > 1
+        session.pubkey_connection = connection_token
         session.responded_fill = True
 
         # Parse optional features (e.g., "features=neutrino_compat")
@@ -507,6 +522,20 @@ class CoinJoinSession:
         session.crypto = crypto
         logger.debug(f"Processed !pubkey from {nick}: {nacl_pubkey[:16]}..., encryption set up")
         return True
+
+    async def send_fill(self, nick: str, data: str) -> None:
+        session = self.maker_sessions[nick]
+        peer = (
+            self.directory_client.get_connected_peer(nick)
+            if session.comm_channel == "direct"
+            else None
+        )
+        session.fill_connection = peer.connection_token if peer else None
+        channel = await self.directory_client.send_privmsg(
+            nick, "fill", data, log_routing=True, force_channel=session.comm_channel
+        )
+        if channel != session.comm_channel:
+            raise RuntimeError(f"Channel mismatch for {nick}")
 
     async def _phase_fill(self) -> PhaseResult:
         """Send !fill to all selected makers and wait for !pubkey responses.
@@ -616,11 +645,7 @@ class CoinJoinSession:
         for nick in pending_nicks:
             session = self.maker_sessions[nick]
             fill_data = f"{session.offer.oid} {self.cj_amount} {taker_pubkey} {commitment_hex}"
-            channel = await self.directory_client.send_privmsg(
-                nick, "fill", fill_data, log_routing=True, force_channel=session.comm_channel
-            )
-            # Verify the channel used matches what we recorded
-            assert channel == session.comm_channel, f"Channel mismatch for {nick}"
+            await self.send_fill(nick, fill_data)
 
         timeout = self.config.maker_timeout_sec
         expected_nicks = list(pending_nicks)
@@ -669,7 +694,9 @@ class CoinJoinSession:
 
                 try:
                     response_data = responses[nick]["data"].strip()
-                    if not self.process_pubkey_response(nick, response_data):
+                    if not self.process_pubkey_response(
+                        nick, response_data, responses[nick].get("connection_token")
+                    ):
                         failed_makers.append(nick)
                         del self.maker_sessions[nick]
                 except Exception as e:
@@ -727,6 +754,7 @@ class CoinJoinSession:
             return PhaseResult(
                 success=False,
                 failed_makers=failed_makers,
+                silent_makers=silent_makers,
                 blacklist_error=blacklist_error,
                 blacklist_makers=blacklist_makers,
             )
@@ -734,6 +762,7 @@ class CoinJoinSession:
         return PhaseResult(
             success=True,
             failed_makers=failed_makers,
+            silent_makers=silent_makers,
             blacklist_error=blacklist_error,
             blacklist_makers=blacklist_makers,
         )
@@ -785,11 +814,17 @@ class CoinJoinSession:
             # Report incompatible makers as failed so the replacement loop can
             # ignore them and pick substitutes before any PoDLE proof is revealed.
             if len(self.maker_sessions) < self.config.minimum_makers:
-                logger.error(
-                    f"Not enough compatible makers: {len(self.maker_sessions)} "
-                    f"< {self.config.minimum_makers}. Neutrino takers require makers that "
-                    f"provide extended UTXO metadata (neutrino_compat)."
-                )
+                if incompatible_makers:
+                    logger.error(
+                        f"Not enough compatible makers: {len(self.maker_sessions)} "
+                        f"< {self.config.minimum_makers}. Neutrino takers require makers that "
+                        f"provide extended UTXO metadata (neutrino_compat)."
+                    )
+                else:
+                    logger.error(
+                        f"Not enough makers left to authenticate: {len(self.maker_sessions)} "
+                        f"< {self.config.minimum_makers}"
+                    )
                 return PhaseResult(success=False, failed_makers=incompatible_makers)
 
         # A key-only !pubkey may be another message the maker signed, re-labelled
@@ -869,6 +904,7 @@ class CoinJoinSession:
         # already dropped for incompatibility so they are ignored going forward.
         failed_makers: list[str] = list(incompatible_makers)
         unavailable_makers: list[str] = []
+        silent_makers: list[str] = []
 
         # Process responses
         # Maker sends !ioauth as ENCRYPTED space-separated:
@@ -1092,6 +1128,7 @@ class CoinJoinSession:
             else:
                 logger.warning(f"No !ioauth response from {nick}")
                 failed_makers.append(nick)
+                silent_makers.append(nick)
                 del self.maker_sessions[nick]
 
         # The sweep fee budget was fixed at order selection for typical maker
@@ -1107,6 +1144,7 @@ class CoinJoinSession:
             return PhaseResult(
                 success=False,
                 failed_makers=failed_makers,
+                silent_makers=silent_makers,
                 unavailable_makers=unavailable_makers,
                 over_budget_makers=over_budget_makers,
                 unroutable_makers=unroutable_makers,
@@ -1116,6 +1154,7 @@ class CoinJoinSession:
         return PhaseResult(
             success=True,
             failed_makers=failed_makers,
+            silent_makers=silent_makers,
             unavailable_makers=unavailable_makers,
             over_budget_makers=over_budget_makers,
             unroutable_makers=unroutable_makers,
@@ -1145,6 +1184,12 @@ class CoinJoinSession:
         than falling back to a directory, and that only costs this maker.
         Other send errors propagate.
         """
+        if (
+            not session.pubkey_extended
+            and self.config.bare_pubkey_policy == BarePubkeyPolicy.STRICT
+        ):
+            if not self._same_direct_connection(session):
+                return False
         try:
             await self.directory_client.send_privmsg(
                 nick,
@@ -1160,6 +1205,15 @@ class CoinJoinSession:
             return False
         return True
 
+    def _same_direct_connection(self, session: MakerSession) -> bool:
+        peer = self.directory_client.get_connected_peer(session.nick)
+        return (
+            session.comm_channel == "direct"
+            and peer is not None
+            and session.fill_connection is not None
+            and session.fill_connection is session.pubkey_connection is peer.connection_token
+        )
+
     async def _route_bare_pubkey_sessions(self, nicks: list[str]) -> list[str]:
         """Apply ``bare_pubkey_policy`` to sessions with a key-only ``!pubkey``.
 
@@ -1174,12 +1228,20 @@ class CoinJoinSession:
             return []
 
         routable: set[str] = set()
-        if policy == BarePubkeyPolicy.DIRECT:
+        if policy in (BarePubkeyPolicy.DIRECT, BarePubkeyPolicy.STRICT):
             timeout = float(self.config.maker_timeout_sec)
             verified = await asyncio.gather(
                 *(self.directory_client.connect_verified_direct(n, timeout) for n in bare)
             )
-            routable = {nick for nick, ok in zip(bare, verified, strict=True) if ok}
+            routable = {
+                nick
+                for nick, ok in zip(bare, verified, strict=True)
+                if ok
+                and (
+                    policy == BarePubkeyPolicy.DIRECT
+                    or self._same_direct_connection(self.maker_sessions[nick])
+                )
+            }
 
         removed: list[str] = []
         for nick in bare:
@@ -1230,7 +1292,7 @@ class CoinJoinSession:
                 mining_fee += residual
             base_fee = self._estimate_tx_fee(num_inputs, num_outputs, use_base_rate=True)
             if (tolerance is None or base_fee / budget <= 1 + tolerance) and fee_rate_meets_minimum(
-                mining_fee, estimate_p2wpkh_vsize(num_inputs, num_outputs), fee_rate_floor
+                mining_fee, self.estimate_vsize(num_inputs, num_outputs), fee_rate_floor
             ):
                 break
             dropped.append(kept.pop())
@@ -1469,7 +1531,7 @@ class CoinJoinSession:
                 # taker's approved total outflow.
                 #
                 # Calculate actual vsize for fee rate logging
-                actual_tx_vsize = estimate_p2wpkh_vsize(num_inputs, num_outputs)
+                actual_tx_vsize = self.estimate_vsize(num_inputs, num_outputs)
 
                 # Use the budget as the tx_fee
                 tx_fee = self._sweep_tx_fee_budget
@@ -1819,8 +1881,7 @@ class CoinJoinSession:
         """
         import math
 
-        # P2WPKH: ~68 vbytes per input, 31 vbytes per output, ~11 overhead
-        vsize = estimate_p2wpkh_vsize(num_inputs, num_outputs)
+        vsize = self.estimate_vsize(num_inputs, num_outputs)
 
         # Use base rate for deterministic calculations (sweeps),
         # otherwise use the session's randomized rate for privacy
@@ -1952,7 +2013,7 @@ class CoinJoinSession:
             utxo["value"] for session in self.maker_sessions.values() for utxo in session.utxos
         )
         fee = total_input - sum(output.value for output in tx.outputs)
-        vsize = estimate_p2wpkh_vsize(len(tx.inputs), len(tx.outputs))
+        vsize = self.estimate_vsize(len(tx.inputs), len(tx.outputs))
         if fee < 0:
             return "CoinJoin has a negative miner fee"
         if fee > self.config.max_fee_rate_sat_vb * vsize:
@@ -2216,6 +2277,7 @@ class CoinJoinSession:
 
         # Process responses
         low_fee_decline: tuple[float, float] | None = None
+        silent_signers: set[str] = set()
         for nick in list(self.maker_sessions.keys()):
             if nick in responses:
                 if responses[nick].get("error"):
@@ -2230,6 +2292,7 @@ class CoinJoinSession:
                     session = self.maker_sessions[nick]
                     if session.crypto is None:
                         logger.warning(f"No encryption session for {nick}")
+                        silent_signers.add(nick)
                         del self.maker_sessions[nick]
                         continue
 
@@ -2240,6 +2303,7 @@ class CoinJoinSession:
 
                     if not response_data_list:
                         logger.warning(f"Empty !sig response from {nick}")
+                        silent_signers.add(nick)
                         del self.maker_sessions[nick]
                         continue
 
@@ -2335,6 +2399,8 @@ class CoinJoinSession:
                             f"Signature count mismatch for {nick}: "
                             f"verified {len(sig_infos)}, expected {len(session.utxos)}"
                         )
+                        if len(sig_infos) == len(response_data_list) < len(session.utxos):
+                            silent_signers.add(nick)
                         del self.maker_sessions[nick]
                         continue
 
@@ -2351,6 +2417,7 @@ class CoinJoinSession:
                     del self.maker_sessions[nick]
             else:
                 logger.warning(f"No !sig response from {nick}")
+                silent_signers.add(nick)
                 del self.maker_sessions[nick]
 
         # Every maker whose inputs are in the transaction MUST provide valid
@@ -2364,7 +2431,9 @@ class CoinJoinSession:
         missing_makers = required_makers - signed_makers
 
         if missing_makers:
-            self.failed_signer_nicks.update(missing_makers - self.declined_signer_nicks)
+            failed_signers = missing_makers - self.declined_signer_nicks
+            self.failed_signer_nicks.update(failed_signers)
+            self.silent_signer_nicks.update(failed_signers & silent_signers)
             missing_signature_reason = (
                 f"Missing or invalid signatures from maker(s): {', '.join(sorted(missing_makers))}"
             )
@@ -2620,7 +2689,8 @@ class CoinJoinSession:
         - RANDOM_PEER: Random maker selected. Falls back to next maker on failure,
                        then self as last resort. Good balance of privacy and reliability.
         - MULTIPLE_PEERS: Broadcast to N random makers simultaneously (default 3).
-                          Falls back to self if all fail. Recommended for Neutrino.
+                          Succeeds only once the transaction is observed on the backend;
+                          falls back to self if all sends fail or it is never observed.
         - NOT_SELF: Try makers sequentially, never self. Maximum privacy.
                     WARNING: No fallback if all makers fail!
 
@@ -2729,27 +2799,21 @@ class CoinJoinSession:
             peer_count = min(self.config.broadcast_peer_count, len(maker_nicks))
             selected_peers = secure_random.sample(maker_nicks, peer_count)
 
+            start_time = time.monotonic()
+            deadline = start_time + self.config.broadcast_timeout_sec
             success_count = await self._broadcast_to_all_makers(selected_peers, tx_b64)
 
             if success_count > 0:
-                self.broadcast_method = f"makers-unverified:{success_count}"
-                if has_mempool:
-                    logger.info(
-                        f"Broadcast sent to {success_count}/{peer_count} makers "
-                        "(MULTIPLE_PEERS policy)."
-                    )
-                else:
-                    logger.info(
-                        "Broadcast sent to makers and will be confirmed via block monitoring"
-                    )
-                    logger.bind(sensitive=True).info(
-                        "Broadcast sent to {}/{} makers. "
-                        "Transaction {} will be confirmed via block monitoring",
-                        success_count,
-                        peer_count,
-                        expected_txid,
-                    )
-                return expected_txid
+                if await self._wait_for_broadcast(
+                    expected_txid,
+                    deadline,
+                    via=f"{success_count}/{peer_count} makers",
+                    start_time=start_time,
+                ):
+                    self.broadcast_method = f"makers:{success_count}"
+                    return expected_txid
+                logger.warning("Transaction not visible after !push to makers")
+                return await self._broadcast_self(fallback_reason="maker_broadcast_unverified")
 
             # All peers failed, fall back to self
             return await self._broadcast_self(fallback_reason="peer_delivery_failed")
@@ -2941,6 +3005,104 @@ class CoinJoinSession:
             logger.bind(sensitive=True).warning("Self-broadcast failure detail: {}", e)
             return ""
 
+    async def _wait_for_broadcast(
+        self, expected_txid: str, deadline: float, *, via: str, start_time: float
+    ) -> bool:
+        """
+        Poll the backend until the expected transaction is visible or the deadline passes.
+
+        Exact-txid visibility through get_transaction() is checked first (for Neutrino this
+        uses the watched-mempool tracker). Output verification of the taker's CJ and change
+        outputs is the fallback for transactions that confirm and leave the tracker before
+        they are observed here, and for backends without arbitrary txid lookup.
+
+        Args:
+            expected_txid: Transaction ID the signed transaction must produce
+            deadline: ``time.monotonic()`` value after which polling stops
+            via: Sensitive description of the relay used (maker nick or peer summary)
+            start_time: ``time.monotonic()`` value when the broadcast attempt began
+
+        Returns:
+            True if the transaction was observed before the deadline
+        """
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
+                current_height = await self.backend.get_block_height()
+        except Exception as e:
+            logger.debug("Could not get block height, proceeding without a hint")
+            logger.bind(sensitive=True).debug("Block height lookup detail: {}", e)
+            current_height = None
+
+        taker_cj_vout = self._get_taker_cj_output_index()
+        if taker_cj_vout is None:
+            logger.warning(
+                "Could not find taker CJ output index; chain-output fallback is unavailable"
+            )
+
+        taker_change_vout = self._get_taker_change_output_index()
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+
+            try:
+                async with asyncio.timeout(remaining):
+                    try:
+                        tx = await self.backend.get_transaction(expected_txid)
+                    except Exception as e:
+                        logger.debug("Exact transaction lookup failed, trying output verification")
+                        logger.bind(sensitive=True).debug(
+                            "Exact transaction lookup failed for {}: {}", expected_txid, e
+                        )
+                        tx = None
+                    if tx is not None and tx.txid == expected_txid:
+                        logger.info("Transaction broadcast detected in mempool")
+                        logger.bind(sensitive=True).info(
+                            "Transaction broadcast via {} detected in mempool: {} (total: {:.2f}s)",
+                            via,
+                            expected_txid,
+                            time.monotonic() - start_time,
+                        )
+                        return True
+
+                    cj_verified = False
+                    if taker_cj_vout is not None and self.cj_destination:
+                        cj_verified = await self.backend.verify_tx_output(
+                            txid=expected_txid,
+                            vout=taker_cj_vout,
+                            address=self.cj_destination,
+                            start_height=current_height,
+                        )
+                    change_verified = True
+                    if taker_change_vout is not None and self.taker_change_address:
+                        change_verified = await self.backend.verify_tx_output(
+                            txid=expected_txid,
+                            vout=taker_change_vout,
+                            address=self.taker_change_address,
+                            start_height=current_height,
+                        )
+
+                    if cj_verified and change_verified:
+                        logger.info("Transaction broadcast confirmed on chain")
+                        logger.bind(sensitive=True).info(
+                            "Transaction broadcast via {} confirmed on chain: {} (total: {:.2f}s)",
+                            via,
+                            expected_txid,
+                            time.monotonic() - start_time,
+                        )
+                        return True
+            except TimeoutError:
+                return False
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(2.0, remaining))
+
     async def _broadcast_via_maker(self, maker_nick: str, tx_b64: str) -> str:
         """
         Request a maker to broadcast the transaction.
@@ -2982,99 +3144,12 @@ class CoinJoinSession:
             builder = CoinJoinTxBuilder(self.config.bitcoin_network or self.config.network)
             expected_txid = builder.get_txid(self.final_tx)
 
-            # Get current block height for Neutrino optimization
-            try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError
-                async with asyncio.timeout(remaining):
-                    current_height = await self.backend.get_block_height()
-            except Exception as e:
-                logger.debug("Could not get block height, proceeding without a hint")
-                logger.bind(sensitive=True).debug("Block height lookup detail: {}", e)
-                current_height = None
+            if await self._wait_for_broadcast(
+                expected_txid, deadline, via=maker_nick, start_time=start_time
+            ):
+                self.broadcast_method = f"maker:{maker_nick}"
+                return expected_txid
 
-            # Get taker's CJ output index for verification
-            taker_cj_vout = self._get_taker_cj_output_index()
-            if taker_cj_vout is None:
-                logger.warning(
-                    "Could not find taker CJ output index; chain-output fallback is unavailable"
-                )
-
-            # Also get change output for additional verification
-            taker_change_vout = self._get_taker_change_output_index()
-
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-
-                try:
-                    async with asyncio.timeout(remaining):
-                        try:
-                            tx = await self.backend.get_transaction(expected_txid)
-                        except Exception as e:
-                            logger.debug(
-                                "Exact transaction lookup failed, trying output verification"
-                            )
-                            logger.bind(sensitive=True).debug(
-                                "Exact transaction lookup failed for {}: {}", expected_txid, e
-                            )
-                            tx = None
-                        if tx is not None and tx.txid == expected_txid:
-                            self.broadcast_method = f"maker:{maker_nick}"
-                            total_time = time.monotonic() - start_time
-                            logger.info("Transaction broadcast via maker detected in mempool")
-                            logger.bind(sensitive=True).info(
-                                "Transaction broadcast via {} detected in mempool: {} "
-                                "(total: {:.2f}s)",
-                                maker_nick,
-                                expected_txid,
-                                total_time,
-                            )
-                            return expected_txid
-
-                        # Neutrino removes transactions from its watched-mempool endpoint
-                        # after confirmation. Preserve address-based chain verification for
-                        # that race and for backends without arbitrary txid lookup.
-                        cj_verified = False
-                        if taker_cj_vout is not None and self.cj_destination:
-                            cj_verified = await self.backend.verify_tx_output(
-                                txid=expected_txid,
-                                vout=taker_cj_vout,
-                                address=self.cj_destination,
-                                start_height=current_height,
-                            )
-                        change_verified = True
-                        if taker_change_vout is not None and self.taker_change_address:
-                            change_verified = await self.backend.verify_tx_output(
-                                txid=expected_txid,
-                                vout=taker_change_vout,
-                                address=self.taker_change_address,
-                                start_height=current_height,
-                            )
-
-                        if cj_verified and change_verified:
-                            self.broadcast_method = f"maker:{maker_nick}"
-                            total_time = time.monotonic() - start_time
-                            logger.info("Transaction broadcast via maker confirmed on chain")
-                            logger.bind(sensitive=True).info(
-                                "Transaction broadcast via {} confirmed on chain: {} "
-                                "(total: {:.2f}s)",
-                                maker_nick,
-                                expected_txid,
-                                total_time,
-                            )
-                            return expected_txid
-                except TimeoutError:
-                    break
-
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                await asyncio.sleep(min(2.0, remaining))
-
-            # Could not verify broadcast
             total_time = time.monotonic() - start_time
             logger.debug("Could not confirm broadcast via maker within the timeout")
             logger.bind(sensitive=True).debug(

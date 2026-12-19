@@ -2566,6 +2566,8 @@ async def test_phase_fill_promotes_silent_makers_to_blacklist(
     # are promoted because at least one explicit blacklist hit was seen.
     assert result.blacklist_error is True
     assert set(result.blacklist_makers) == {"J5Explicit", "J5Silent1", "J5Silent2"}
+    # Only the makers that never answered are silent; the explicit rejection is not.
+    assert set(result.silent_makers) == {"J5Silent1", "J5Silent2"}
 
 
 @pytest.mark.asyncio
@@ -2632,6 +2634,7 @@ async def test_phase_fill_does_not_promote_silent_makers_without_blacklist_hit(
     result = await taker._session._phase_fill()
 
     assert set(result.failed_makers) == {"J5Silent1", "J5Silent2"}
+    assert set(result.silent_makers) == {"J5Silent1", "J5Silent2"}
     # No explicit blacklist hit -> blacklist_error stays False, no promotion.
     assert result.blacklist_error is False
     assert result.blacklist_makers == []
@@ -3270,6 +3273,27 @@ class TestNeutrinoIncompatibleMakerReplacement:
         taker.directory_client.send_privmsg.assert_not_awaited()
         taker.directory_client.wait_for_responses.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_phase_auth_short_pool_does_not_blame_neutrino_compat(self):
+        """A pool that is short for other reasons must not report a compat problem."""
+        taker = self._make_neutrino_taker(minimum_makers=2)
+        compatible = MakerSession(
+            nick="J5good", offer=_simple_offer("J5good"), supports_neutrino_compat=True
+        )
+        compatible.crypto, _ = make_crypto_pair()
+        taker._session.maker_sessions = {"J5good": compatible}
+        records: list[str] = []
+        sink = logger.add(lambda message: records.append(str(message)), level="ERROR")
+        try:
+            result = await taker._session._phase_auth()
+        finally:
+            logger.remove(sink)
+
+        assert result.success is False
+        assert result.failed_makers == []
+        assert any("Not enough makers left to authenticate: 1 < 2" in r for r in records)
+        assert not any("neutrino_compat" in r for r in records)
+
     def test_process_pubkey_response_parses_features(self):
         """The shared !pubkey processing must record neutrino_compat support."""
         from taker.coinjoin_session import CoinJoinSession
@@ -3444,7 +3468,7 @@ class TestNeutrinoIncompatibleMakerReplacement:
 
         assert ok is True
         # The incompatible maker was ignored and hard-excluded from re-selection.
-        taker.orderbook_manager.add_ignored_maker.assert_any_call("J5legacy")
+        taker.orderbook_manager.add_ignored_maker.assert_any_call("J5legacy", persist=True)
         _, kwargs = taker.orderbook_manager.select_makers.call_args
         assert "J5legacy" in kwargs["hard_exclude_nicks"]
         assert kwargs["required_features"] == {"neutrino_compat"}
@@ -3517,7 +3541,7 @@ class TestNeutrinoIncompatibleMakerReplacement:
 
         assert ok is True
         # The silent replacement was ignored and hard-excluded from the retry.
-        taker.orderbook_manager.add_ignored_maker.assert_any_call("J5silent")
+        taker.orderbook_manager.add_ignored_maker.assert_any_call("J5silent", persist=False)
         _, kwargs = taker.orderbook_manager.select_makers.call_args
         assert "J5silent" in kwargs["hard_exclude_nicks"]
         assert "J5silent" not in taker._session.maker_sessions
@@ -3948,6 +3972,134 @@ class TestReplacementTargetRestoration:
         assert "J5expensive" not in taker._session.maker_sessions
         assert "J5expensive" not in selected
         taker._session._phase_fill.assert_awaited_once()
+
+    @staticmethod
+    def _fund_tight_sweep(taker: Taker) -> tuple[Offer, Offer]:
+        """Fund a sweep that covers a zero-fee replacement but not a paid one.
+
+        Returns (unaffordable, affordable) replacement offers.
+        """
+        session = taker._session
+        taker.config.round_up_cj_fees = False
+        taker.config.equalize_cj_fees = False
+        session.is_sweep = True
+        session._sweep_tx_fee_budget = 5_000
+        current_fees = 1_000 * len(session.maker_sessions)  # _simple_offer: 0.1% of 1M
+        session.preselected_utxos = [
+            make_utxo(value=session.cj_amount + current_fees + session._sweep_tx_fee_budget + 500)
+        ]
+        return (
+            _simple_offer("J5paid"),
+            _simple_offer("J5free").model_copy(update={"cjfee": "0"}),
+        )
+
+    @pytest.mark.asyncio
+    async def test_auth_skips_unaffordable_sweep_replacement_and_selects_again(self):
+        taker = self._make_taker(minimum_makers=1, target_makers=2, current_makers=1)
+        next(iter(taker._session.maker_sessions.values())).responded_auth = True
+        paid, free = self._fund_tight_sweep(taker)
+        taker._session.podle_commitment = MagicMock()
+        taker._session.verify_own_inputs = AsyncMock(return_value=True)
+        taker._session._phase_auth = AsyncMock(
+            side_effect=[
+                PhaseResult(success=True, podle_revealed=True, failed_makers=["J5gone"]),
+                PhaseResult(success=True),
+            ]
+        )
+        taker.orderbook_manager.select_makers.side_effect = [
+            ({"J5paid": paid}, 0),
+            ({"J5free": free}, 0),
+        ]
+        taker.podle_manager = MagicMock()
+
+        async def mini_fill(replacement_offers, failed_nicks):
+            for nick, offer in replacement_offers.items():
+                taker._session.maker_sessions[nick] = MakerSession(nick=nick, offer=offer)
+            return True
+
+        taker._fill_replacement_makers = AsyncMock(side_effect=mini_fill)
+
+        assert await taker._run_auth_with_replacements(
+            required_features=None,
+            get_private_key=MagicMock(),
+            max_replacement_attempts=3,
+        )
+
+        assert "J5free" in taker._session.maker_sessions
+        assert "J5paid" not in taker._session.maker_sessions
+        second_selection = taker.orderbook_manager.select_makers.call_args_list[1]
+        assert "J5paid" in second_selection.kwargs["hard_exclude_nicks"]
+        # The skipped candidate was never contacted and spent no PoDLE index.
+        taker._fill_replacement_makers.assert_awaited_once()
+        taker.podle_manager.generate_fresh_commitment.assert_called_once()
+        assert all(
+            call.args != ("J5paid",)
+            for call in taker.orderbook_manager.add_ignored_maker.call_args_list
+        )
+
+    @pytest.mark.asyncio
+    async def test_auth_proceeds_at_floor_when_no_sweep_replacement_fits(self):
+        taker = self._make_taker(minimum_makers=1, target_makers=2, current_makers=1)
+        next(iter(taker._session.maker_sessions.values())).responded_auth = True
+        paid, _ = self._fund_tight_sweep(taker)
+        taker._session.podle_commitment = MagicMock()
+        taker._session._phase_auth = AsyncMock(
+            return_value=PhaseResult(success=True, podle_revealed=True)
+        )
+        taker.orderbook_manager.select_makers.side_effect = [
+            ({f"J5paid{i}": paid.model_copy(update={"counterparty": f"J5paid{i}"})}, 0)
+            for i in range(2)
+        ]
+        taker.podle_manager = MagicMock()
+        taker._fill_replacement_makers = AsyncMock()
+
+        assert await taker._run_auth_with_replacements(
+            required_features=None,
+            get_private_key=MagicMock(),
+            max_replacement_attempts=2,
+        )
+
+        assert taker.state != TakerState.FAILED
+        assert list(taker._session.maker_sessions) == ["J5maker0"]
+        assert taker.orderbook_manager.select_makers.call_count == 2
+        taker.podle_manager.generate_fresh_commitment.assert_not_called()
+        taker._fill_replacement_makers.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_fill_skips_unaffordable_sweep_replacement_and_selects_again(self):
+        taker = self._make_taker(minimum_makers=1, target_makers=2, current_makers=1)
+        paid, free = self._fund_tight_sweep(taker)
+        selected = {nick: session.offer for nick, session in taker._session.maker_sessions.items()}
+        taker._session._phase_fill = AsyncMock(
+            side_effect=[
+                PhaseResult(success=True, failed_makers=["J5gone"]),
+                PhaseResult(success=True),
+            ]
+        )
+        taker.orderbook_manager.select_makers.side_effect = [
+            ({"J5paid": paid}, 0),
+            ({"J5free": free}, 0),
+        ]
+
+        notifier = MagicMock()
+        notifier.notify_coinjoin_start = AsyncMock()
+        with patch("taker.taker.get_notifier", return_value=notifier):
+            assert await taker._run_fill_with_replacements(
+                destination="bcrt1qdest",
+                selected_offers=selected,
+                required_features=None,
+                mixdepth=0,
+                get_private_key=MagicMock(),
+                max_replacement_attempts=3,
+            )
+
+        assert "J5free" in taker._session.maker_sessions
+        assert "J5paid" not in taker._session.maker_sessions
+        assert "J5paid" not in selected
+        second_selection = taker.orderbook_manager.select_makers.call_args_list[1]
+        assert "J5paid" in second_selection.kwargs["hard_exclude_nicks"]
+        # One fill pass for the original set and one for the affordable replacement.
+        assert taker._session._phase_fill.await_count == 2
 
     @pytest.mark.asyncio
     async def test_auth_replacement_history_failure_never_sends_mini_fill(self):

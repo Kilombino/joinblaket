@@ -19,15 +19,20 @@ import inspect
 import math
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, cast
 
-from jmcore.bitcoin import calculate_tx_vsize, get_address_type
+from jmcore.bitcoin import (
+    address_to_scriptpubkey_for_network,
+    calculate_tx_vsize,
+    get_address_type,
+)
 from jmcore.bond_calc import calculate_timelocked_fidelity_bond_value
 from jmcore.btc_script import derive_bond_address
 from jmcore.commitment_blacklist import set_blacklist_path
 from jmcore.constants import BITCOIN_DUST_THRESHOLD
 from jmcore.crypto import NickIdentity
-from jmcore.fee_policy import estimate_p2wpkh_vsize, fee_rate_meets_minimum
+from jmcore.fee_policy import fee_rate_meets_minimum, output_script_extra_vsize
 from jmcore.logging_context import coinjoin_id_from_commitment, coinjoin_log_context
 from jmcore.models import Offer
 from jmcore.notifications import get_notifier
@@ -47,7 +52,7 @@ from jmwallet.wallet.spend import resolve_input_utxos
 from loguru import logger
 
 from taker.coinjoin_session import CoinJoinSession
-from taker.config import Schedule, TakerConfig, resolve_counterparty_count
+from taker.config import BarePubkeyPolicy, Schedule, TakerConfig, resolve_counterparty_count
 from taker.eligibility import (
     FAILURE_NO_ELIGIBLE_UTXOS,
     FAILURE_NOT_ENOUGH_MAKERS,
@@ -64,6 +69,7 @@ from taker.models import MakerSession, PhaseResult, TakerState
 from taker.monitoring import TakerMonitoringMixin
 from taker.multi_directory import MultiDirectoryClient
 from taker.orderbook import (
+    MakerChoice,
     OrderbookManager,
     calculate_cj_fee,
     calculate_cj_fee_plan,
@@ -103,6 +109,18 @@ def _append_confirmation_hint(message: str, taker_utxo_age: int) -> str:
         f"{taker_utxo_age} confirmation(s) (taker_utxo_age setting). "
         f"Wait for more confirmations or lower taker_utxo_age in your config."
     )
+
+
+@dataclass(frozen=True)
+class _FeeHeadroomFailure:
+    """Why a maker set fails the fee preflight.
+
+    ``sweep_underfunded`` means the set's maker fees exceed the approved sweep
+    funding; a different (cheaper) maker set can still fit.
+    """
+
+    reason: str
+    sweep_underfunded: bool = False
 
 
 def _estimate_initial_tx_shape(
@@ -169,7 +187,7 @@ def warn_if_destination_script_mismatch(destination: str) -> str | None:
     if dest_type == _WALLET_OUTPUT_SCRIPT_TYPE:
         return None
     logger.warning(
-        f"Destination address {destination} is {dest_type} but wallet is "
+        f"Destination address is {dest_type} but wallet is "
         f"{_WALLET_OUTPUT_SCRIPT_TYPE} (native segwit). Mixing script types "
         "in CoinJoin outputs fingerprints your output and reduces the "
         "effective anonymity set. Consider sending to a bech32 "
@@ -1085,6 +1103,50 @@ class Taker(TakerMonitoringMixin):
         logger.info(f"Updated {updated_count} offers with verified fidelity bond values")
 
     def _preflight_fee_headroom(self, offers: dict[str, Offer]) -> bool:
+        """Fail the round unless ``offers`` fit the fee limits (see ``_fee_headroom_failure``)."""
+        failure = self._fee_headroom_failure(offers)
+        if failure is None:
+            return True
+        self._fail_fee_headroom(failure)
+        return False
+
+    def _fail_fee_headroom(self, failure: _FeeHeadroomFailure) -> None:
+        self._session.last_failure_reason = failure.reason
+        if failure.sweep_underfunded:
+            logger.error(failure.reason)
+        else:
+            logger.error("CoinJoin fee headroom is insufficient")
+            logger.bind(sensitive=True).error("Fee headroom detail: {}", failure.reason)
+        self.state = TakerState.FAILED
+
+    def _affordable_replacements(
+        self, candidates: dict[str, Offer], skipped_nicks: set[str]
+    ) -> dict[str, Offer] | None:
+        """Keep the replacement candidates the approved sweep funding can pay.
+
+        A sweep fixes its CoinJoin amount when the user confirms, so a candidate
+        whose fee would make the maker set underfunded is skipped (and added to
+        ``skipped_nicks``) instead of failing the round; other candidates can
+        still fit. Any other fee headroom failure fails the round and returns None.
+        """
+        current = {nick: session.offer for nick, session in self._session.maker_sessions.items()}
+        accepted: dict[str, Offer] = {}
+        for nick, offer in candidates.items():
+            failure = self._fee_headroom_failure(current | accepted | {nick: offer})
+            if failure is None:
+                accepted[nick] = offer
+            elif failure.sweep_underfunded:
+                skipped_nicks.add(nick)
+                logger.info(
+                    f"Skipping replacement maker {nick}: its fee does not fit the "
+                    "approved sweep funding"
+                )
+            else:
+                self._fail_fee_headroom(failure)
+                return None
+        return accepted
+
+    def _fee_headroom_failure(self, offers: dict[str, Offer]) -> _FeeHeadroomFailure | None:
         """Bound complete mining fees before exposing a commitment to a maker set.
 
         Unknown makers can each use just one input. More actual inputs can make
@@ -1098,7 +1160,7 @@ class Taker(TakerMonitoringMixin):
         else:
             minimum_inputs = len(session.preselected_utxos) + len(offers)
             minimum_outputs = 1 + 2 * len(offers)
-            minimum_vsize = estimate_p2wpkh_vsize(minimum_inputs, minimum_outputs)
+            minimum_vsize = session.estimate_vsize(minimum_inputs, minimum_outputs)
             maker_contributions = sum(offer.txfee for offer in offers.values())
             if session.is_sweep:
                 fee_plan = calculate_cj_fee_plan(
@@ -1114,14 +1176,13 @@ class Taker(TakerMonitoringMixin):
                     - session._sweep_tx_fee_budget
                 )
                 if residual < 0:
-                    reason = "Sweep maker fees exceed selected funding before commitment exposure"
-                    session.last_failure_reason = reason
-                    logger.error(reason)
-                    self.state = TakerState.FAILED
-                    return False
+                    return _FeeHeadroomFailure(
+                        "Sweep maker fees exceed selected funding before commitment exposure",
+                        sweep_underfunded=True,
+                    )
                 complete_fee = session._sweep_tx_fee_budget + maker_contributions
                 if residual > BITCOIN_DUST_THRESHOLD:
-                    minimum_vsize = estimate_p2wpkh_vsize(minimum_inputs, minimum_outputs + 1)
+                    minimum_vsize = session.estimate_vsize(minimum_inputs, minimum_outputs + 1)
                 else:
                     complete_fee += residual
             else:
@@ -1136,18 +1197,14 @@ class Taker(TakerMonitoringMixin):
                 )
             cap = self.config.max_fee_rate_sat_vb
             if complete_fee <= cap * minimum_vsize:
-                return True
+                return None
             reason = (
                 f"Conservative CoinJoin miner fee rate {complete_fee / minimum_vsize:.2f} sat/vB "
                 f"exceeds safety cap {cap:.2f} sat/vB before commitment exposure. "
                 "Lower the requested fee rate or maker contributions, or explicitly raise "
                 "wallet.max_fee_rate_sat_vb only if you intend to pay this much."
             )
-        session.last_failure_reason = reason
-        logger.error("CoinJoin fee headroom is insufficient")
-        logger.bind(sensitive=True).error("Fee headroom detail: {}", reason)
-        self.state = TakerState.FAILED
-        return False
+        return _FeeHeadroomFailure(reason)
 
     def _not_enough_makers_failure(self, found: int, sweep: bool) -> TakerFailure:
         """:meth:`_not_enough_makers_reason` with its stable code."""
@@ -1196,6 +1253,68 @@ class Taker(TakerMonitoringMixin):
             f"{bumped_count}/{len(fee_plan)} maker payments increased"
         )
 
+    def _chosen_makers_selected(
+        self, chosen_makers: set[str] | None, selected_offers: dict[str, Offer]
+    ) -> bool:
+        """Fail the round when not every manually chosen maker could be selected."""
+        if chosen_makers is None:
+            return True
+        missing = chosen_makers - selected_offers.keys()
+        if not missing:
+            return True
+        return self._fail_chosen_makers(self.orderbook_manager.describe_unavailable_makers(missing))
+
+    def _chosen_makers_listed(
+        self,
+        chosen_makers: set[str] | None,
+        offers: list[Offer],
+        required_features: set[str] | None,
+    ) -> bool:
+        """Fail early, naming the nicks, when a chosen maker cannot be in this round.
+
+        Runs before the orderbook-wide early exits, which only report counts.
+        """
+        if chosen_makers is None:
+            return True
+        offers_by_nick: dict[str, list[Offer]] = {}
+        for offer in offers:
+            offers_by_nick.setdefault(offer.counterparty, []).append(offer)
+        details: dict[str, str] = {}
+        for nick in sorted(chosen_makers):
+            nick_offers = offers_by_nick.get(nick, [])
+            if nick in self.orderbook_manager.own_wallet_nicks:
+                details[nick] = "is one of this wallet's own nicks"
+            elif not nick_offers:
+                details[nick] = "has no offer in the current orderbook"
+            elif (
+                required_features
+                and FEATURE_NEUTRINO_COMPAT in required_features
+                and all(
+                    o.features
+                    and not o.features.get(FEATURE_NEUTRINO_COMPAT)
+                    and not o.neutrino_compat
+                    for o in nick_offers
+                )
+            ):
+                details[nick] = "does not support neutrino_compat, which this backend requires"
+        if not details:
+            return True
+        return self._fail_chosen_makers(details)
+
+    def _fail_chosen_makers(self, details: dict[str, str]) -> bool:
+        """Log why each chosen maker cannot be used and fail the round."""
+        reason = f"{len(details)} chosen maker(s) cannot be used"
+        logger.error(reason)
+        for nick, why in details.items():
+            if nick in self.orderbook_manager.own_wallet_nicks:
+                logger.error(f"A chosen maker {why}")
+                logger.bind(sensitive=True).error(f"Chosen maker {nick} {why}")
+            else:
+                logger.error(f"Chosen maker {nick} {why}")
+        self._session.last_failure_reason = reason
+        self.state = TakerState.FAILED
+        return False
+
     async def do_coinjoin(
         self,
         amount: int,
@@ -1205,6 +1324,7 @@ class Taker(TakerMonitoringMixin):
         exclude_nicks: set[str] | None = None,
         input_utxos: list[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        chosen_makers: set[str] | None = None,
     ) -> str | None:
         """Run one CoinJoin with fresh, non-reusable per-round state."""
         if self._round_lock.locked():
@@ -1224,6 +1344,7 @@ class Taker(TakerMonitoringMixin):
                 exclude_nicks=exclude_nicks,
                 penalized_maker_keys=penalized_maker_keys,
                 input_utxos=input_utxos,
+                chosen_makers=chosen_makers,
             )
 
     async def _do_coinjoin(
@@ -1235,6 +1356,7 @@ class Taker(TakerMonitoringMixin):
         exclude_nicks: set[str] | None = None,
         input_utxos: list[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
+        chosen_makers: set[str] | None = None,
     ) -> str | None:
         """
         Execute a single CoinJoin transaction.
@@ -1255,6 +1377,9 @@ class Taker(TakerMonitoringMixin):
             penalized_maker_keys: Recent maker nick and bond identity keys to
                 probabilistically penalize without excluding them. The tumbler
                 uses this for one-phase counterparty diversity.
+            chosen_makers: Maker nicks picked by the user. Exactly these makers
+                are asked to join, the counterparty count becomes their number,
+                and failed makers are never replaced with other makers.
 
         Returns:
             Transaction ID if successful, None otherwise
@@ -1291,6 +1416,17 @@ class Taker(TakerMonitoringMixin):
                 else self.config.counterparty_count
             )
             n_makers = resolve_counterparty_count(requested)
+            if chosen_makers is not None:
+                n_makers = len(chosen_makers)
+                if n_makers < self.config.minimum_makers:
+                    reason = (
+                        f"Chose {n_makers} maker(s), but at least "
+                        f"{self.config.minimum_makers} are required (minimum_makers)"
+                    )
+                    logger.error(reason)
+                    self._session.last_failure_reason = reason
+                    self.state = TakerState.FAILED
+                    return None
             self._session.maker_target_count = n_makers
 
             # Resolve explicit or interactive input requests before orderbook
@@ -1318,6 +1454,22 @@ class Taker(TakerMonitoringMixin):
                 # Warn when the user-supplied destination does not match the
                 # wallet's native script type (#113).
                 warn_if_destination_script_mismatch(destination)
+                try:
+                    destination_script = address_to_scriptpubkey_for_network(
+                        destination,
+                        (self.config.bitcoin_network or self.config.network).value,
+                    )
+                except ValueError as e:
+                    logger.error("CoinJoin destination address is not valid for the network")
+                    logger.bind(sensitive=True).error("Destination address error: {}", e)
+                    self._session.last_failure_reason = (
+                        "Destination address is not valid for the configured Bitcoin network"
+                    )
+                    self.state = TakerState.FAILED
+                    return None
+                self._session.destination_extra_vsize = output_script_extra_vsize(
+                    destination_script
+                )
 
             # Resolve fee rate early (before any fee estimation calls)
             try:
@@ -1349,6 +1501,9 @@ class Taker(TakerMonitoringMixin):
             required_features: set[str] | None = None
             if self.backend.requires_neutrino_metadata():
                 required_features = {FEATURE_NEUTRINO_COMPAT}
+
+            if not self._chosen_makers_listed(chosen_makers, offers, required_features):
+                return None
 
             # Early compatibility pre-check for neutrino takers: count how many offers
             # are from makers known to support neutrino_compat (via peerlist_features or
@@ -1526,6 +1681,16 @@ class Taker(TakerMonitoringMixin):
                 # so we MUST use this same value at build time to avoid residual fees.
                 self._session._sweep_tx_fee_budget = estimated_tx_fee
 
+                if self.config.select_makers:
+                    chosen_makers = self._select_makers_interactively(
+                        cj_amount=total_input_value - estimated_tx_fee,
+                        n=n_makers,
+                        required_features=required_features,
+                        is_sweep=True,
+                    )
+                    if chosen_makers is None:
+                        return None
+
                 # Use sweep order selection - this calculates exact cj_amount for zero change
                 selected_offers, self._session.cj_amount, total_fee = (
                     self.orderbook_manager.select_makers_for_sweep(
@@ -1535,9 +1700,12 @@ class Taker(TakerMonitoringMixin):
                         required_features=required_features,
                         exclude_nicks=exclude_nicks,
                         penalized_maker_keys=penalized_maker_keys,
+                        only_nicks=chosen_makers,
                     )
                 )
 
+                if not self._chosen_makers_selected(chosen_makers, selected_offers):
+                    return None
                 if len(selected_offers) < self.config.minimum_makers:
                     self._record_failure(
                         self._not_enough_makers_failure(len(selected_offers), sweep=True)
@@ -1554,14 +1722,26 @@ class Taker(TakerMonitoringMixin):
                     "Selecting {} makers for {:,} sats...", n_makers, self._session.cj_amount
                 )
 
+                if self.config.select_makers:
+                    chosen_makers = self._select_makers_interactively(
+                        cj_amount=self._session.cj_amount,
+                        n=n_makers,
+                        required_features=required_features,
+                    )
+                    if chosen_makers is None:
+                        return None
+
                 selected_offers, total_fee = self.orderbook_manager.select_makers(
                     cj_amount=self._session.cj_amount,
                     n=n_makers,
                     required_features=required_features,
                     exclude_nicks=exclude_nicks,
                     penalized_maker_keys=penalized_maker_keys,
+                    only_nicks=chosen_makers,
                 )
 
+                if not self._chosen_makers_selected(chosen_makers, selected_offers):
+                    return None
                 if len(selected_offers) < self.config.minimum_makers:
                     self._record_failure(
                         self._not_enough_makers_failure(len(selected_offers), sweep=False)
@@ -1792,7 +1972,10 @@ class Taker(TakerMonitoringMixin):
                 return None
             self._activate_coinjoin_log_context()
 
-            max_replacement_attempts = self.config.max_maker_replacement_attempts
+            # Replacements would bring in makers the user did not choose.
+            max_replacement_attempts = (
+                0 if chosen_makers is not None else self.config.max_maker_replacement_attempts
+            )
             if not await self._run_fill_with_replacements(
                 destination=destination,
                 selected_offers=selected_offers,
@@ -1850,7 +2033,9 @@ class Taker(TakerMonitoringMixin):
                         ", ".join(sorted(incompatible_nicks)),
                     )
                 for nick in self._session.failed_signer_nicks:
-                    self.orderbook_manager.add_ignored_maker(nick)
+                    self.orderbook_manager.add_ignored_maker(
+                        nick, persist=nick not in self._session.silent_signer_nicks
+                    )
                 logger.error("Signature collection failed")
                 self.state = TakerState.FAILED
                 return None
@@ -1882,6 +2067,82 @@ class Taker(TakerMonitoringMixin):
             if self.state != TakerState.COMPLETE:
                 self.release_input_locks()
             self._clear_coinjoin_log_context()
+
+    def _select_makers_interactively(
+        self,
+        cj_amount: int,
+        n: int,
+        required_features: set[str] | None,
+        is_sweep: bool = False,
+    ) -> set[str] | None:
+        """Let the user pick the makers (``--select-makers``).
+
+        Returns the picked nicks, which the round then uses like ``--maker``,
+        or ``None`` when the round cannot go on (state set to FAILED or
+        CANCELLED).
+
+        For a sweep, ``cj_amount`` is the most the inputs allow and makers are
+        listed for it, so a maker whose maxsize is just below it is not shown.
+        The real amount is lower by the picked makers' fees; when a picked
+        maker does not accept it, the picker reopens with the reason.
+        """
+        from taker.maker_selector import select_makers_interactive
+
+        choices = self.orderbook_manager.selectable_makers(cj_amount, required_features)
+        if len(choices) < n:
+            reason = (
+                f"Not enough makers to choose from: need {n}, {len(choices)} can join this CoinJoin"
+            )
+            logger.error(reason)
+            self._session.last_failure_reason = reason
+            self.state = TakerState.FAILED
+            return None
+
+        logger.info(f"Launching interactive maker selector ({len(choices)} makers, need {n})...")
+
+        def fee_total(makers: list[MakerChoice]) -> int:
+            return self.orderbook_manager.selection_fee(makers, cj_amount)
+
+        picked: list[str] = []
+        notice = ""
+        while True:
+            try:
+                picked = select_makers_interactive(
+                    choices,
+                    n,
+                    cj_amount,
+                    is_sweep=is_sweep,
+                    selected=picked,
+                    notice=notice,
+                    fee_total=fee_total,
+                )
+            except RuntimeError as e:
+                reason = str(e)
+                logger.error(reason)
+                self._session.last_failure_reason = reason
+                self.state = TakerState.FAILED
+                return None
+
+            if not picked:
+                logger.info("Maker selection cancelled by user")
+                self.state = TakerState.CANCELLED
+                return None
+
+            problem = (
+                self.orderbook_manager.sweep_selection_problem(
+                    [c for c in choices if c.nick in picked], cj_amount, required_features
+                )
+                if is_sweep
+                else None
+            )
+            if problem is None:
+                break
+            logger.warning("The picked makers cannot join this sweep, reopening the maker picker")
+            logger.bind(sensitive=True).warning(problem)
+            notice = problem
+
+        logger.info(f"Manually selected makers: {', '.join(picked)}")
+        return set(picked)
 
     async def _maybe_select_utxos_interactively(
         self, amount: int, mixdepth: int | None
@@ -2010,8 +2271,11 @@ class Taker(TakerMonitoringMixin):
             if auth_result.success and current_makers >= target_makers:
                 return True
 
+            silent_nicks = set(auth_result.silent_makers)
             for failed_nick in auth_result.failed_makers:
-                self.orderbook_manager.add_ignored_maker(failed_nick)
+                self.orderbook_manager.add_ignored_maker(
+                    failed_nick, persist=failed_nick not in silent_nicks
+                )
                 failed_nicks.add(failed_nick)
                 logger.debug(f"Added {failed_nick} to ignored makers (failed auth)")
             for unavailable_nick in auth_result.unavailable_makers:
@@ -2068,12 +2332,13 @@ class Taker(TakerMonitoringMixin):
                 if not replacement_offers:
                     break
 
-                prospective_offers = {
-                    nick: maker_session.offer
-                    for nick, maker_session in self._session.maker_sessions.items()
-                } | replacement_offers
-                if not self._preflight_fee_headroom(prospective_offers):
+                affordable_offers = self._affordable_replacements(replacement_offers, failed_nicks)
+                if affordable_offers is None:
                     return False
+                if not affordable_offers:
+                    # Skipped candidates are hard-excluded; select again.
+                    continue
+                replacement_offers = affordable_offers
 
                 if len(replacement_offers) < needed:
                     logger.info(
@@ -2175,6 +2440,11 @@ class Taker(TakerMonitoringMixin):
         logger.debug("Running fill phase for replacement makers...")
         new_maker_nicks = list(replacement_offers.keys())
 
+        if self.config.bare_pubkey_policy == BarePubkeyPolicy.STRICT:
+            await asyncio.gather(
+                *(self.directory_client.connect_verified_direct(n, 5.0) for n in new_maker_nicks)
+            )
+
         commitment_hex = self._session.podle_commitment.to_commitment_str()
         taker_pubkey = self._session.crypto_session.get_pubkey_hex()
 
@@ -2195,13 +2465,7 @@ class Taker(TakerMonitoringMixin):
             fill_data = (
                 f"{session.offer.oid} {self._session.cj_amount} {taker_pubkey} {commitment_hex}"
             )
-            await self.directory_client.send_privmsg(
-                nick,
-                "fill",
-                fill_data,
-                log_routing=True,
-                force_channel=session.comm_channel,
-            )
+            await self._session.send_fill(nick, fill_data)
 
         responses = await self.directory_client.wait_for_responses(
             expected_nicks=new_maker_nicks,
@@ -2211,10 +2475,13 @@ class Taker(TakerMonitoringMixin):
 
         for nick in new_maker_nicks:
             ready = False
+            silent = nick not in responses
             if nick in responses and not responses[nick].get("error"):
                 try:
                     response_data = responses[nick]["data"].strip()
-                    ready = self._session.process_pubkey_response(nick, response_data)
+                    ready = self._session.process_pubkey_response(
+                        nick, response_data, responses[nick].get("connection_token")
+                    )
                     if ready:
                         logger.debug(f"Replacement maker {nick} ready")
                 except Exception as e:
@@ -2227,7 +2494,7 @@ class Taker(TakerMonitoringMixin):
             if not ready:
                 self._session.maker_sessions.pop(nick, None)
                 failed_nicks.add(nick)
-                self.orderbook_manager.add_ignored_maker(nick)
+                self.orderbook_manager.add_ignored_maker(nick, persist=not silent)
         return True
 
     async def _run_fill_with_replacements(
@@ -2293,6 +2560,7 @@ class Taker(TakerMonitoringMixin):
                         f"Could not persist majority-reported blacklisted commitment: {exc}"
                     )
 
+            silent_nicks = set(fill_result.silent_makers)
             if fill_result.blacklist_error and not majority_blacklist:
                 logger.warning(
                     f"Minority blacklist rejection from {fill_result.blacklist_makers} "
@@ -2300,7 +2568,9 @@ class Taker(TakerMonitoringMixin):
                     "and trying replacement with the same commitment."
                 )
                 for failed_nick in fill_result.failed_makers:
-                    self.orderbook_manager.add_ignored_maker(failed_nick)
+                    self.orderbook_manager.add_ignored_maker(
+                        failed_nick, persist=failed_nick not in silent_nicks
+                    )
                     failed_nicks.add(failed_nick)
                     logger.debug(f"Added {failed_nick} to ignored makers (minority blacklist)")
             elif fill_result.blacklist_error:
@@ -2310,12 +2580,16 @@ class Taker(TakerMonitoringMixin):
                 )
                 blacklist_nicks = set(fill_result.blacklist_makers)
                 for failed_nick in set(fill_result.failed_makers) - blacklist_nicks:
-                    self.orderbook_manager.add_ignored_maker(failed_nick)
+                    self.orderbook_manager.add_ignored_maker(
+                        failed_nick, persist=failed_nick not in silent_nicks
+                    )
                     failed_nicks.add(failed_nick)
                     logger.debug(f"Added {failed_nick} to ignored makers (failed fill)")
             elif fill_result.failed_makers:
                 for failed_nick in fill_result.failed_makers:
-                    self.orderbook_manager.add_ignored_maker(failed_nick)
+                    self.orderbook_manager.add_ignored_maker(
+                        failed_nick, persist=failed_nick not in silent_nicks
+                    )
                     failed_nicks.add(failed_nick)
                     logger.debug(f"Added {failed_nick} to ignored makers (failed fill)")
 
@@ -2326,11 +2600,13 @@ class Taker(TakerMonitoringMixin):
                         f"(attempt {podle_retry + 2}/{max_podle_retries})..."
                     )
                     podle_retry += 1
+                    # Only drop makers that failed in this fill. A maker that was on
+                    # the ignore list before the round was selected on purpose (soft
+                    # fallback or --maker), so a new commitment must not drop it.
                     prospective_offers = {
                         nick: offer
                         for nick, offer in selected_offers.items()
-                        if nick not in self.orderbook_manager.ignored_makers
-                        and nick not in failed_nicks
+                        if nick not in failed_nicks
                     }
                     if not self._preflight_fee_headroom(prospective_offers):
                         return False
@@ -2385,9 +2661,7 @@ class Taker(TakerMonitoringMixin):
                     self._activate_coinjoin_log_context()
                     self._session.maker_sessions = {
                         nick: MakerSession(nick=nick, offer=offer, supports_neutrino_compat=False)
-                        for nick, offer in selected_offers.items()
-                        if nick not in self.orderbook_manager.ignored_makers
-                        and nick not in failed_nicks
+                        for nick, offer in prospective_offers.items()
                     }
                     continue
 
@@ -2409,65 +2683,67 @@ class Taker(TakerMonitoringMixin):
                 return False
 
             needed = target_makers - current_makers
-            if replacement_attempt >= max_replacement_attempts:
-                if fill_result.success and current_makers >= self.config.minimum_makers:
-                    logger.warning(
-                        f"Fill replacement attempts exhausted; proceeding with {current_makers}/"
-                        f"{target_makers} makers (minimum {self.config.minimum_makers})"
+            replacement_offers: dict[str, Offer] = {}
+            while not replacement_offers:
+                if replacement_attempt >= max_replacement_attempts:
+                    if fill_result.success and current_makers >= self.config.minimum_makers:
+                        logger.warning(
+                            f"Fill replacement attempts exhausted; proceeding with "
+                            f"{current_makers}/{target_makers} makers "
+                            f"(minimum {self.config.minimum_makers})"
+                        )
+                        return True
+                    reason = (
+                        f"Fill phase failed: only {current_makers} responding makers remain, "
+                        f"below minimum {self.config.minimum_makers}"
                     )
-                    return True
-                reason = (
-                    f"Fill phase failed: only {current_makers} responding makers remain, "
-                    f"below minimum {self.config.minimum_makers}"
+                    logger.error(reason)
+                    self._session.last_failure_reason = reason
+                    self.state = TakerState.FAILED
+                    return False
+
+                replacement_attempt += 1
+                logger.info(
+                    f"Attempting maker replacement (attempt {replacement_attempt}/"
+                    f"{max_replacement_attempts}): need {needed} more makers"
                 )
-                logger.error(reason)
-                self._session.last_failure_reason = reason
-                self.state = TakerState.FAILED
-                return False
 
-            replacement_attempt += 1
-            logger.info(
-                f"Attempting maker replacement (attempt {replacement_attempt}/"
-                f"{max_replacement_attempts}): need {needed} more makers"
-            )
+                current_session_nicks = set(self._session.maker_sessions.keys())
+                candidate_offers, _ = self.orderbook_manager.select_makers(
+                    cj_amount=self._session.cj_amount,
+                    n=needed,
+                    hard_exclude_nicks=current_session_nicks | failed_nicks,
+                    required_features=required_features,
+                    penalized_maker_keys=penalized_maker_keys,
+                )
 
-            current_session_nicks = set(self._session.maker_sessions.keys())
-            replacement_offers, _ = self.orderbook_manager.select_makers(
-                cj_amount=self._session.cj_amount,
-                n=needed,
-                hard_exclude_nicks=current_session_nicks | failed_nicks,
-                required_features=required_features,
-                penalized_maker_keys=penalized_maker_keys,
-            )
-
-            if not replacement_offers:
-                if fill_result.success and current_makers >= self.config.minimum_makers:
-                    logger.warning(
-                        f"No fill replacements available; proceeding with {current_makers}/"
-                        f"{target_makers} makers (minimum {self.config.minimum_makers})"
+                if not candidate_offers:
+                    if fill_result.success and current_makers >= self.config.minimum_makers:
+                        logger.warning(
+                            f"No fill replacements available; proceeding with {current_makers}/"
+                            f"{target_makers} makers (minimum {self.config.minimum_makers})"
+                        )
+                        return True
+                    reason = (
+                        f"Fill phase failed: no replacements available and only "
+                        f"{current_makers} makers remain (minimum {self.config.minimum_makers})"
                     )
-                    return True
-                reason = (
-                    f"Fill phase failed: no replacements available and only {current_makers} "
-                    f"makers remain (minimum {self.config.minimum_makers})"
-                )
-                logger.error(reason)
-                self._session.last_failure_reason = reason
-                self.state = TakerState.FAILED
-                return False
+                    logger.error(reason)
+                    self._session.last_failure_reason = reason
+                    self.state = TakerState.FAILED
+                    return False
+
+                # Skipped candidates are hard-excluded, so the next attempt selects others.
+                affordable_offers = self._affordable_replacements(candidate_offers, failed_nicks)
+                if affordable_offers is None:
+                    return False
+                replacement_offers = affordable_offers
 
             if len(replacement_offers) < needed:
                 logger.info(
                     f"Fill replacement selection is partial: found {len(replacement_offers)}, "
                     f"need {needed}; retrying the remaining deficit"
                 )
-
-            prospective_offers = {
-                nick: maker_session.offer
-                for nick, maker_session in self._session.maker_sessions.items()
-            } | replacement_offers
-            if not self._preflight_fee_headroom(prospective_offers):
-                return False
 
             for nick, offer in replacement_offers.items():
                 self._session.maker_sessions[nick] = MakerSession(
@@ -2520,7 +2796,7 @@ class Taker(TakerMonitoringMixin):
         # Keep the ceiling on the same size model as the pre-sign check.
         # Witness-size variation must not reject an otherwise approved round
         # near the cap; exact signed size still governs the floor and reporting.
-        policy_vsize = estimate_p2wpkh_vsize(len(tx.inputs), total_outputs)
+        policy_vsize = self._session.estimate_vsize(len(tx.inputs), total_outputs)
         policy_fee_rate = actual_mining_fee / policy_vsize
         if actual_mining_fee > self.config.max_fee_rate_sat_vb * policy_vsize:
             reason = (

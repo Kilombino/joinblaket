@@ -51,6 +51,14 @@ menu; repeat it for each input and specify the source mixdepth. Fidelity bonds
 are shown but never selectable as CoinJoin inputs, even after expiry; redeem them
 with `jm-wallet send --select-utxos` instead.
 
+Makers are normally chosen automatically, weighted by fidelity bond. To choose
+them yourself, add `--select-makers`: after the orderbook is fetched, a menu
+lists the makers that can join this CoinJoin, sorted by bond value and then by
+fee, and you select exactly the counterparty count. Makers on your ignored list
+(they failed an earlier CoinJoin) are flagged with `!`. `--maker NICK` names them
+directly instead; repeat it for each maker. Either way, only the chosen makers
+are used, and a maker that fails is not replaced, so the round stops instead.
+
 ## Configuration Notes
 
 Set fee limits in `[taker]` in your configuration. Consult the installed
@@ -76,6 +84,9 @@ allows a rate between the base rate and 1.2 times that rate, not 0.2 times it.
 Previously problematic makers are avoided when enough alternatives exist, but
 the persisted ignored list is a preference, not a permanent ban. Inspect the
 reported failure before using `jm-taker clear-ignored-makers` to reset it.
+Makers that do not answer are skipped only for the rest of the process, because a
+directory can drop messages and make honest makers look silent. Makers that send
+invalid or rejecting responses are written to the persisted list.
 
 ## Tumbler
 

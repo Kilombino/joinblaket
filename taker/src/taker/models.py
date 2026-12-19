@@ -53,6 +53,8 @@ class MakerSession:
     # key-only body can be another signed message re-labelled, so it is not
     # trusted for !auth over a relayed channel (see BarePubkeyPolicy).
     pubkey_extended: bool = False
+    fill_connection: object | None = Field(default=None, repr=False, exclude=True)
+    pubkey_connection: object | None = Field(default=None, repr=False, exclude=True)
     # Communication channel used for this session (must be consistent throughout)
     # "direct" = peer-to-peer onion connection
     # "directory:<host>:<port>" = relayed through specific directory
@@ -78,6 +80,9 @@ class PhaseResult:
     # authenticate to in this round. Excluded for the round, never blacklisted:
     # a relay can provoke this, so persisting it would let it ban honest makers.
     unroutable_makers: list[str] = Field(default_factory=list)
+    # Subset of failed_makers that never answered in this phase. A relay can
+    # provoke silence, so these are excluded in-process but never persisted.
+    silent_makers: list[str] = Field(default_factory=list)
     blacklist_error: bool = False  # True if any maker rejected due to blacklisted commitment
     # Subset of failed_makers that specifically rejected with a "blacklist" error.
     # Used so the taker can tell "minority blacklist rejection" (probably a lying

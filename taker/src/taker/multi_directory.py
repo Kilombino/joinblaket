@@ -48,6 +48,7 @@ class _QueuedDirectMessage:
     peer_nick: str
     message: dict[str, Any]
     charged_bytes: int
+    connection_token: object | None
 
 
 @dataclass(frozen=True)
@@ -490,7 +491,8 @@ class MultiDirectoryClient(DirectoryClientPool):
             ):
                 logger.debug(f"Direct message queue full, dropping message from {nick}")
                 return
-            self._direct_message_queue.put_nowait(_QueuedDirectMessage(nick, msg, size))
+            token = self._peer_connections[nick].connection_token
+            self._direct_message_queue.put_nowait(_QueuedDirectMessage(nick, msg, size, token))
             self._direct_message_queue_bytes += size
             self._direct_message_usage[nick] = (peer_count + 1, peer_bytes + size)
         except Exception as e:
@@ -501,7 +503,7 @@ class MultiDirectoryClient(DirectoryClientPool):
     def _direct_message_size(msg: dict[str, Any]) -> int:
         return len(json.dumps(msg).encode("utf-8"))
 
-    def _dequeue_direct_message(self) -> dict[str, Any]:
+    def _dequeue_direct_message(self) -> _QueuedDirectMessage:
         """Release the immutable admission charge even for rejected responses."""
         entry = self._direct_message_queue.get_nowait()
         self._direct_message_queue_bytes -= entry.charged_bytes
@@ -510,7 +512,7 @@ class MultiDirectoryClient(DirectoryClientPool):
             del self._direct_message_usage[entry.peer_nick]
         else:
             self._direct_message_usage[entry.peer_nick] = (count - 1, size - entry.charged_bytes)
-        return entry.message
+        return entry
 
     async def _on_peer_disconnect(self, nick: str) -> None:
         """Handle peer disconnection."""
@@ -627,6 +629,9 @@ class MultiDirectoryClient(DirectoryClientPool):
         in the directory, they are considered online. This avoids incorrectly filtering
         offers as "stale" based on slow peerlist responses.
 
+        A directory whose fetch fails is disconnected and dropped from ``clients``,
+        whatever the state of its transport, so later messages cannot be routed to it.
+
         Args:
             max_wait: Hard ceiling in seconds (default: 120s).
             min_wait: Minimum seconds before early exit is allowed (default: 30s).
@@ -647,6 +652,12 @@ class MultiDirectoryClient(DirectoryClientPool):
                 return (server, offers)
             except Exception as e:
                 logger.warning(f"Failed to fetch orderbook from {server}: {e}")
+                # Left routable, bind_session() could pin makers to this
+                # directory and the first !fill would abort the whole round.
+                if self.clients.get(server) is client:
+                    self.clients.pop(server)
+                # Graceful close can wait on the blocked writer that failed the fetch.
+                client.abort()
                 return (server, [])
 
         # Fetch from all directories in parallel
@@ -841,8 +852,8 @@ class MultiDirectoryClient(DirectoryClientPool):
 
         Error handling:
         - Makers may send !error messages instead of the expected response
-        - These indicate protocol failures (e.g., blacklisted PoDLE commitment)
-        - Errors are returned in the response dict with {"error": True, "data": "reason"}
+            - The legacy signature does not cover the command. Report errors only
+              at the deadline, when there was no expected response from that maker.
 
         Deduplication:
         - When connected to multiple directory servers, the same response may arrive
@@ -865,6 +876,7 @@ class MultiDirectoryClient(DirectoryClientPool):
         accumulate_responses = expected_command == "!sig"
 
         responses: dict[str, dict[str, Any]] = {}
+        pending_errors: dict[str, str] = {}
         remaining_nicks = set(expected_nicks)
         deduplicator = ResponseDeduplicator()
         # For !sig accumulation: track seen data per nick to drop cross-directory
@@ -886,8 +898,6 @@ class MultiDirectoryClient(DirectoryClientPool):
                     if nick not in responses:
                         return False
                     response = responses[nick]
-                    if response.get("error"):
-                        continue
                     data = response.get("data", [])
                     if not isinstance(data, list):
                         return False
@@ -896,7 +906,9 @@ class MultiDirectoryClient(DirectoryClientPool):
                         return False
             return True
 
-        def process_message(msg: dict[str, Any], source: str) -> None:
+        def process_message(
+            msg: dict[str, Any], source: str, direct: _QueuedDirectMessage | None = None
+        ) -> None:
             """Process a single message from any source (directory or direct)."""
             nonlocal responses, remaining_nicks
 
@@ -919,7 +931,7 @@ class MultiDirectoryClient(DirectoryClientPool):
                 return
             # A direct connection speaks only for the nick we dialed. Without
             # this, a reachable peer could inject lines another maker signed.
-            if msg.get("from_direct") and msg.get("from_nick") != from_nick:
+            if direct is not None and direct.peer_nick != from_nick:
                 logger.warning(f"Dropping direct line claiming {from_nick} via {source}")
                 return
 
@@ -932,24 +944,10 @@ class MultiDirectoryClient(DirectoryClientPool):
             payload = parsed[2].split(" ", 1)[1].strip() if " " in parsed[2] else ""
 
             if command == "error":
-                if not deduplicator.add_response(from_nick, "error", line, source):
-                    return
-                if from_nick in responses:
-                    logger.warning(
-                        f"Ignoring late !error from {from_nick} after an earlier response"
-                    )
-                    return
-                responses[from_nick] = {"error": True, "data": _data or "Unknown error"}
-                remaining_nicks.discard(from_nick)
-                logger.warning("Received error from peer")
-                logger.bind(sensitive=True).warning(f"Received error from {from_nick}: {_data}")
+                pending_errors.setdefault(from_nick, _data or "Unknown error")
                 return
 
             if command != expected_command.lstrip("!"):
-                return
-
-            if responses.get(from_nick, {}).get("error"):
-                logger.warning(f"Ignoring late {expected_command} from {from_nick} after !error")
                 return
 
             if not accumulate_responses:
@@ -957,6 +955,8 @@ class MultiDirectoryClient(DirectoryClientPool):
                     logger.debug(f"Duplicate {expected_command} from {from_nick} via {source}")
                     return
                 responses[from_nick] = {"data": payload}
+                if command == "pubkey" and direct is not None:
+                    responses[from_nick]["connection_token"] = direct.connection_token
                 remaining_nicks.discard(from_nick)
                 logger.debug(f"Received {expected_command} from {from_nick} via {source}")
             else:
@@ -995,8 +995,8 @@ class MultiDirectoryClient(DirectoryClientPool):
             # First, drain any pending direct peer messages (non-blocking)
             while True:
                 try:
-                    msg = self._dequeue_direct_message()
-                    process_message(msg, "direct")
+                    entry = self._dequeue_direct_message()
+                    process_message(entry.message, "direct", entry)
                 except asyncio.QueueEmpty:
                     break
 
@@ -1060,6 +1060,8 @@ class MultiDirectoryClient(DirectoryClientPool):
                 f"({stats.duplicate_rate:.1f}% duplicate rate)"
             )
 
+        for nick, reason in pending_errors.items():
+            responses.setdefault(nick, {"error": True, "data": reason})
         return responses
 
     async def wait_for_response(

@@ -52,6 +52,11 @@ version in a trailing comment, so a moved or compromised tag cannot change the
 code a workflow runs. Maintainers advance the pins deliberately, as with other
 dependencies.
 
+The release workflow pushes only the scanned `release-candidate-<sha>` images.
+Stable Docker tags (`X.Y.Z`, `X.Y`, `latest`) are created only by
+`promote-release.yaml`, by digest, after the trusted signature quorum has
+verified the release manifest that records those digests.
+
 All high and critical image findings are retained in the workflow artifacts.
 Findings with a published fix block image promotion; findings without a fix
 produce warnings for maintainer review. Scanner matches identify affected
@@ -131,17 +136,19 @@ changing private transaction message sizes or signed-input lock policy:
 | --- | --- |
 | Directory pending handshakes | At most 128, or `max_peers` when smaller; separate from established capacity |
 | Public broadcast ingress | 32 KiB/s per connection generation, 256 KiB burst |
-| Public broadcast forwarding | 16 MiB/s across recipients, 64 MiB burst |
+| Public broadcast forwarding | 16 MiB/s across recipients, 64 MiB burst; a sender whose recent fan-out exceeds an equal share of the refill cannot use the lower half of the burst, which stays available to lighter senders |
 | Tracked directory offers | 256 per connection generation; order IDs at most 64 characters |
-| Maker direct sockets | 256 across all identity generations; 60-second receive-idle and initial authentication deadlines |
+| Maker direct sockets | 256 across all identity generations; 60-second receive-idle and initial authentication deadlines; at the limit the oldest socket that does not carry an active CoinJoin session is closed to admit the newcomer |
 | Maker active sessions | 128; at the cap, an accepted new `!fill` may expire the oldest idle preauth session, never one with admitted handlers |
 | Directory client buffered messages | 1,024 messages and 8 MiB serialized data |
 | Taker direct-peer queue | 1,024 messages and 8 MiB per assigned peer identity; 2,048 messages and 16 MiB total |
 | Client message collection | 10,000 messages and 32 MiB per collection/fetch |
 | Client retained state | 10,000 offers and 20,000 peers per directory; 64 features per peer |
+| Client retained offers per nick | 256 distinct order IDs across public and private offers; excess new IDs are ignored without disconnecting, existing offers remain updatable |
 | Feature metadata | 128 UTF-8 bytes per identifier; directory admission also retains 32 keys and 64 characters per identifier |
 | Watcher bond caches | 4,096 positive entries and 4,096 short-lived retry entries |
 | Watcher mempool verification | At most 256 claims per update, five concurrent lookups, 60-second retry cooldown |
+| Notification deliveries | 32 queued or in flight per process, retries included; excess notifications are dropped |
 
 Excess public broadcasts are dropped. While fetching a peerlist or orderbook, a
 client also drops relayed traffic beyond its buffer and collection limits, so any

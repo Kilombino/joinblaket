@@ -34,7 +34,6 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.get_version.outputs.version }}
-      notes: ${{ steps.extract_notes.outputs.notes }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -49,24 +48,6 @@ jobs:
           fi
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "Version: ${VERSION}"
-
-      - name: Extract release notes from CHANGELOG
-        id: extract_notes
-        run: |
-          VERSION=${{ steps.get_version.outputs.version }}
-          # Extract notes for this version from CHANGELOG.md
-          if [ -f CHANGELOG.md ]; then
-            # Get content between version header and next version or end
-            NOTES=$(awk "/## \[${VERSION}\]/{flag=1; next} /## \[/{flag=0} flag" CHANGELOG.md)
-            if [ -z "$NOTES" ]; then
-              NOTES="Release ${VERSION}"$'\n\n'"See [CHANGELOG.md](CHANGELOG.md) for details."
-            fi
-          else
-            NOTES="Release ${VERSION}"
-          fi
-          echo "notes<<EOF" >> $GITHUB_OUTPUT
-          echo "$NOTES" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
 
   build-candidate-images:
     needs: prepare
@@ -175,13 +156,16 @@ jobs:
       platforms: >-
         [{"name":"linux/amd64","slug":"linux-amd64"},{"name":"linux/arm64","slug":"linux-arm64"},{"name":"linux/arm/v7","slug":"linux-arm-v7"}]
 
-  promote-docker-images:
+  # Candidate images are only read here. Stable tags (X.Y.Z, X.Y, latest) are
+  # published by promote-release.yaml after the signature quorum verifies the
+  # digests recorded in the release manifest.
+  export-image-digests:
     needs: [prepare, scan-candidate-images]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -210,45 +194,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Promote scanned candidate and export reproducibility digests
+      - name: Export scanned candidate digests
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
+          IMAGE_NAME: ${{ matrix.image }}
           IMAGE: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.image }}
           CANDIDATE_TAG: release-candidate-${{ github.sha }}
         run: |
           set -euo pipefail
-          MAJOR_MINOR_VERSION=${VERSION%.*}
           CANDIDATE_IMAGE=${IMAGE}:${CANDIDATE_TAG}
-          VERSION_IMAGE=${IMAGE}:${VERSION}
-
-          # Retag the already-scanned multi-platform candidate without rebuilding it.
-          docker buildx imagetools create \
-            --tag "${VERSION_IMAGE}" \
-            --tag "${IMAGE}:${MAJOR_MINOR_VERSION}" \
-            --tag "${IMAGE}:latest" \
-            "${CANDIDATE_IMAGE}"
 
           mkdir -p /tmp/digests
-          manifest_digest=$(docker buildx imagetools inspect "${VERSION_IMAGE}" --format '{{.Manifest.Digest}}')
+          manifest_digest=$(docker buildx imagetools inspect "${CANDIDATE_IMAGE}" --format '{{.Manifest.Digest}}')
           if [[ ! ${manifest_digest} =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Could not determine promoted manifest digest for ${VERSION_IMAGE}"
+            echo "::error::Could not determine candidate manifest digest for ${CANDIDATE_IMAGE}"
             exit 1
           fi
-          echo "${manifest_digest}" > /tmp/digests/${{ matrix.image }}-manifest.txt
+          echo "${manifest_digest}" > "/tmp/digests/${IMAGE_NAME}-manifest.txt"
+          DIGEST_IMAGE=${IMAGE}@${manifest_digest}
 
           # Layer digests are content-addressable and enable local reproducibility checks.
           for platform in linux/amd64 linux/arm64 linux/arm/v7; do
             arch=$(echo "$platform" | sed 's|linux/||; s|/|-|')
 
             echo "Extracting layer digests for $platform..."
-            layers=$(docker buildx imagetools inspect "${VERSION_IMAGE}" --raw | \
+            layers=$(docker buildx imagetools inspect "${DIGEST_IMAGE}" --raw | \
               jq -r --arg os "linux" --arg arch "${arch%-*}" --arg variant "${arch#*-}" \
                 '.manifests[] | select(.platform.os == $os and .platform.architecture == $arch and (.platform.variant // "") == (if $variant == $arch then "" else $variant end)) | .digest' | \
               head -1 | \
-              xargs -I{} docker buildx imagetools inspect "${VERSION_IMAGE}@{}" --raw | \
+              xargs -I{} docker buildx imagetools inspect "${IMAGE}@{}" --raw | \
               jq -r '.layers[].digest' | sort)
 
-            echo "${layers}" > /tmp/digests/${{ matrix.image }}-${arch}-layers.txt
+            echo "${layers}" > "/tmp/digests/${IMAGE_NAME}-${arch}-layers.txt"
           done
 
       - name: Upload digest artifact
@@ -259,7 +235,7 @@ jobs:
           retention-days: 1
 
   create-release:
-    needs: [prepare, promote-docker-images]
+    needs: [prepare, export-image-digests]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -267,24 +243,45 @@ jobs:
     outputs:
       version: ${{ needs.prepare.outputs.version }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       # Releases are born as pre-releases so releases/latest (used by the
       # installer, the TUI, and the update check) keeps pointing at the last
       # fully signed release. promote-release.yaml flips the flag once the
       # signature quorum lands on main.
+      #
+      # CHANGELOG text reaches gh only as file data. Expanding it through a
+      # workflow expression would let release notes become shell syntax.
       - name: Create Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          gh release create "${{ needs.prepare.outputs.version }}" \
+          set -euo pipefail
+          notes=""
+          if [ -f CHANGELOG.md ]; then
+            notes=$(awk -v header="## [${VERSION}]" '
+              index($0, header) == 1 { flag = 1; next }
+              /^## \[/ { flag = 0 }
+              flag
+            ' CHANGELOG.md)
+          fi
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          {
+            printf '%s\n\n' '> Awaiting signature quorum: this pre-release is promoted automatically once the required trusted signatures land on `main`.'
+            if [ -n "$notes" ]; then
+              printf '%s\n' "$notes"
+            else
+              printf 'Release %s\n\nSee [CHANGELOG.md](CHANGELOG.md) for details.\n' "$VERSION"
+            fi
+          } > "$notes_file"
+          gh release create "$VERSION" \
             --verify-tag \
             --prerelease \
-            --title "${{ needs.prepare.outputs.version }}" \
-            --notes-file - <<'EOF'
-          > Awaiting signature quorum: this pre-release is promoted automatically once the required trusted signatures land on `main`.
-
-          ${{ needs.prepare.outputs.notes }}
-          EOF
+            --title "$VERSION" \
+            --notes-file "$notes_file"
 
   publish-flatpak:
     needs: create-release
@@ -299,7 +296,7 @@ jobs:
   # Generate release manifest with image digests for reproducible verification
   # ==========================================================================
   generate-manifest:
-    needs: [create-release, promote-docker-images]
+    needs: [create-release, export-image-digests]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -316,9 +313,10 @@ jobs:
           merge-multiple: true
 
       - name: Generate release manifest
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          VERSION=${{ needs.create-release.outputs.version }}
-          COMMIT_SHA=${{ github.sha }}
           SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
           BUILD_DATE=$(date -u -d @$SOURCE_DATE_EPOCH +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -370,8 +368,8 @@ jobs:
       - name: Upload manifest to release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          VERSION=${{ needs.create-release.outputs.version }}
-          COMMIT_SHA=${{ github.sha }}
           git show "${COMMIT_SHA}:install.sh" > install.sh
           gh release upload ${VERSION} release-manifest-${VERSION}.txt install.sh --clobber

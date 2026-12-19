@@ -140,12 +140,23 @@ class DirectoryServer:
             host=settings.health_check_host, port=settings.health_check_port
         )
 
+    @property
+    def stream_read_limit(self) -> int:
+        """Bytes a peer may buffer before its line must end.
+
+        Lines longer than ``max_line_length`` are rejected after reading, so a
+        larger buffer only lets each connection park unparsed bytes; at the
+        peer cap that sum exceeds the deployment memory limit. The extra two
+        bytes keep a maximum-length line terminated by CRLF readable.
+        """
+        return min(self.settings.max_message_size, self.settings.max_line_length + 2)
+
     async def start(self) -> None:
         self.server = await asyncio.start_server(
             self._client_connected,
             self.settings.host,
             self.settings.port,
-            limit=self.settings.max_message_size,
+            limit=self.stream_read_limit,
         )
 
         addr = self.server.sockets[0].getsockname()
@@ -642,26 +653,11 @@ class DirectoryServer:
                 if not self.peer_registry.update_last_seen(peer_key, conn_id):
                     break
 
-                envelope = MessageEnvelope.from_bytes(
-                    data,
-                    max_line_length=self.settings.max_line_length,
-                    max_json_nesting_depth=self.settings.max_json_nesting_depth,
-                )
-
-                if envelope.message_type in {
-                    MessageType.NICK_AUTH_CHALLENGE,
-                    MessageType.NICK_AUTH_PROOF,
-                    MessageType.NICK_AUTH_RESULT,
-                }:
-                    logger.bind(sensitive=True).warning(
-                        f"Out-of-order nick authentication message from {peer_info.nick}"
-                    )
-                    break
-
                 # Rate limiting by connection ID to prevent nick spoofing attacks.
                 # A malicious peer could claim another's nick in handshake and spam
                 # to get the legitimate peer rate-limited. Using conn_id ensures
                 # each physical connection is rate-limited independently.
+                # It runs before parsing so a limited line costs no JSON work.
                 action, delay = self.rate_limiter.check(conn_id)
 
                 if action == RateLimitAction.DISCONNECT:
@@ -688,6 +684,22 @@ class DirectoryServer:
                         )
                     # Drop message but stay connected - this is the "slowdown" approach
                     continue
+
+                envelope = MessageEnvelope.from_bytes(
+                    data,
+                    max_line_length=self.settings.max_line_length,
+                    max_json_nesting_depth=self.settings.max_json_nesting_depth,
+                )
+
+                if envelope.message_type in {
+                    MessageType.NICK_AUTH_CHALLENGE,
+                    MessageType.NICK_AUTH_PROOF,
+                    MessageType.NICK_AUTH_RESULT,
+                }:
+                    logger.bind(sensitive=True).warning(
+                        f"Out-of-order nick authentication message from {peer_info.nick}"
+                    )
+                    break
 
                 await self.message_router.route_message(envelope, peer_key, conn_id)
 

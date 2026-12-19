@@ -10,12 +10,14 @@ from loguru import logger
 
 from jmcore.crypto import NickIdentity
 from jmcore.directory_client import (
+    MAX_DIRECTORY_MOTD_CHARS,
     DirectoryClient,
     DirectoryClientError,
     MessageType,
     _fidelity_bond_claim_key,
 )
 from jmcore.models import Offer, OfferType
+from jmcore.network import ONION_HOSTID
 from jmcore.network import ConnectionError as NetworkConnectionError
 from jmcore.nick_auth import (
     NickAuthChallenge,
@@ -36,19 +38,20 @@ VALID_MAKER_NICKS = (
 )
 
 
-def _handshake_response(*, nick_auth: bool = False) -> bytes:
+def _handshake_response(*, nick_auth: bool = False, motd: object = None) -> bytes:
     features = {FEATURE_NICK_AUTH: True} if nick_auth else {}
-    line = json.dumps(
-        {
-            "accepted": True,
-            "proto-ver-min": 5,
-            "proto-ver-max": 5,
-            "features": features,
-            "nick": "directory",
-            # XBT build: directories must answer with our XBT wire network.
-            "network": "xbt-regtest",
-        }
-    )
+    response: dict[str, object] = {
+        "accepted": True,
+        "proto-ver-min": 5,
+        "proto-ver-max": 5,
+        "features": features,
+        "nick": "directory",
+        # XBT build: directories must answer with our XBT wire network.
+        "network": "xbt-regtest",
+    }
+    if motd is not None:
+        response["motd"] = motd
+    line = json.dumps(response)
     return json.dumps({"type": MessageType.DN_HANDSHAKE.value, "line": line}).encode()
 
 
@@ -219,6 +222,28 @@ async def test_invalid_or_nonpublic_cancel_does_not_remove_offer() -> None:
     await client.listen_continuously(request_orderbook=False)
 
     assert set(client.offers) == {(maker_nick, 0)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("motd", "expected"),
+    [
+        ("Welcome", "Welcome"),
+        ("x" * (MAX_DIRECTORY_MOTD_CHARS + 50), "x" * MAX_DIRECTORY_MOTD_CHARS),
+        (["not", "text"], None),
+        ({"html": "<b>"}, None),
+        (42, None),
+    ],
+)
+async def test_directory_motd_is_kept_only_as_bounded_text(motd: object, expected: object) -> None:
+    connection = AsyncMock()
+    connection.receive.return_value = _handshake_response(motd=motd)
+    client = DirectoryClient("directory-a", 5222, "regtest")
+    client.connection = connection
+
+    await client._handshake()
+
+    assert client.directory_motd == expected
 
 
 @pytest.mark.asyncio
@@ -906,8 +931,10 @@ async def test_privmsg_fidelity_bond_taker_nick():
     client.connection = AsyncMock()
 
     # Maker sending the offer
-    maker_nick = VALID_MAKER_NICK
-    offer_msg = f"{maker_nick}!MyNick!sw0reloffer 0 1000 100000 500 0.001!tbond BOND_PROOF_BASE64"
+    maker = NickIdentity(5)
+    maker_nick = maker.nick
+    signed = maker.sign_message("0 1000 100000 500 0.001!tbond BOND_PROOF_BASE64", ONION_HOSTID)
+    offer_msg = f"{maker_nick}!MyNick!sw0reloffer {signed}"
 
     msg_data = {"type": MessageType.PRIVMSG.value, "line": offer_msg}
 
@@ -1428,6 +1455,47 @@ def _make_offer_msg(
         "type": MessageType.PUBMSG.value,
         "line": f"{nick}!PUBLIC!{offer_type} 0 750000 790107726787 500 {cjfee}",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuous", [True, False])
+async def test_private_offer_admission(continuous: bool) -> None:
+    client = DirectoryClient("host", 1234, "mainnet")
+    client.connection = AsyncMock()
+    client.get_peerlist_with_features = AsyncMock(return_value=[])
+    maker = NickIdentity(5)
+    data = "0 750000 790107726787 500 0.001"
+    signed = maker.sign_message(data, ONION_HOSTID)
+    replies = [
+        f"{maker.nick}!{client.nick}!sw0reloffer {data}",
+        f"{maker.nick}!{client.nick}!sw0reloffer {signed.replace('750000', '800000')}",
+        f"{VALID_MAKER_NICK}!{client.nick}!sw0reloffer {signed}",
+        f"{maker.nick}!{VALID_MAKER_NICK}!sw0reloffer {signed}",
+        f"{maker.nick}!{client.nick}!sw0reloffer {signed}",
+    ]
+    messages = [{"type": MessageType.PRIVMSG.value, "line": line} for line in replies]
+    if continuous:
+        client.connection.receive.side_effect = [
+            *(json.dumps(msg).encode() for msg in messages),
+            asyncio.CancelledError(),
+        ]
+        with contextlib.suppress(asyncio.CancelledError):
+            await client.listen_continuously(request_orderbook=False)
+        offers = client.get_current_offers()
+        assert VALID_MAKER_NICK not in client.peer_features
+    else:
+
+        async def listen(duration: float, *, keep: Any) -> list[dict[str, Any]]:
+            if messages:
+                batch = messages.copy()
+                messages.clear()
+                return batch
+            await asyncio.sleep(duration)
+            return []
+
+        client.listen_for_messages = AsyncMock(side_effect=listen)
+        offers, _ = await client.fetch_orderbooks(max_wait=0.1, min_wait=0, quiet_period=0)
+    assert [(offer.counterparty, offer.minsize) for offer in offers] == [(maker.nick, 750000)]
 
 
 def test_offer_parser_rejects_noncanonical_sender_nick() -> None:

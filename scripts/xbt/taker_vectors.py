@@ -795,6 +795,8 @@ def offer_vectors() -> dict[str, Any]:
     line = f"{maker.nick}!{taker.nick}!sw0reloffer {signed}"
     client = DirectoryClient.__new__(DirectoryClient)
     client.peer_features = {}
+    # 0.45.0: a private offer is only taken when it is addressed to us and its signature verifies
+    client.nick = taker.nick
     parsed = client._parse_offer_from_message(
         line.split("!", 2)[2], maker.nick, taker.nick, MessageType.PRIVMSG.value
     )

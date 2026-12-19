@@ -3,6 +3,7 @@ Tests for message router, focusing on failed send cleanup and offer tracking.
 """
 
 import asyncio
+import math
 
 import pytest
 from jmcore.models import MessageEnvelope, NetworkType, PeerInfo, PeerStatus
@@ -10,7 +11,7 @@ from jmcore.protocol import MessageType
 from jmcore.rate_limiter import TokenBucket
 from loguru import logger
 
-from directory_server.message_router import _MAX_OFFERS_PER_OWNER, MessageRouter
+from directory_server.message_router import _MAX_OFFERS_PER_OWNER, MessageRouter, _FanoutRate
 from directory_server.peer_registry import PeerRegistry
 
 
@@ -907,6 +908,148 @@ class TestPublicRoutingLimits:
             peer.nick for peer in sample_peers[1:]
         ]
 
+    def _fanout_setup(
+        self,
+        registry: PeerRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        sent_messages: list[tuple[str, bytes]],
+        tokens_in_message_units: int,
+        reserve_in_message_units: int,
+    ) -> tuple[MessageRouter, int]:
+        monkeypatch.setattr("directory_server.message_router.time.monotonic", lambda: 1000.0)
+
+        async def record_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+            sent_messages.append((peer_key, data))
+
+        router = MessageRouter(peer_registry=registry, send_callback=record_send)
+        cost = len(self._pubmsg("peer0").to_bytes()) * 4
+        monkeypatch.setattr(
+            "directory_server.message_router._PUBLIC_OUTGOING_RESERVE_BYTES",
+            reserve_in_message_units * cost,
+        )
+        router._public_outgoing_bucket = TokenBucket(
+            capacity=max(tokens_in_message_units, reserve_in_message_units) * cost,
+            refill_rate=0.0,
+        )
+        router._public_outgoing_bucket.tokens = float(tokens_in_message_units * cost)
+        return router, cost
+
+    @staticmethod
+    def _pubmsg(nick: str) -> MessageEnvelope:
+        return MessageEnvelope(
+            message_type=MessageType.PUBMSG, payload=f"{nick}!PUBLIC!bounded broadcast"
+        )
+
+    async def _broadcast_from(
+        self, router: MessageRouter, registry: PeerRegistry, nick: str
+    ) -> None:
+        connection_id = registry.get_connection_id(nick)
+        assert connection_id is not None
+        await router.route_message(self._pubmsg(nick), nick, connection_id)
+
+    def _mark_heavy(self, router: MessageRouter, registry: PeerRegistry, nicks: list[str]) -> None:
+        for nick in nicks:
+            connection_id = registry.get_connection_id(nick)
+            assert connection_id is not None
+            router._public_fanout_rates[(nick, connection_id)] = _FanoutRate(
+                rate=1.0, updated_at=1000.0
+            )
+
+    @pytest.mark.anyio
+    async def test_light_owner_forwards_below_reserve_while_heavy_owners_drop(
+        self, registry, sample_peers, monkeypatch
+    ):
+        sent_messages: list[tuple[str, bytes]] = []
+        router, cost = self._fanout_setup(
+            registry,
+            monkeypatch,
+            sent_messages,
+            tokens_in_message_units=3,
+            reserve_in_message_units=5,
+        )
+        self._mark_heavy(router, registry, ["peer0", "peer1", "peer2"])
+
+        await self._broadcast_from(router, registry, "peer0")
+        assert sent_messages == []
+
+        await self._broadcast_from(router, registry, "peer3")
+        assert sorted(peer_key for peer_key, _data in sent_messages) == [
+            "peer0",
+            "peer1",
+            "peer2",
+            "peer4",
+        ]
+        assert router._public_outgoing_bucket.tokens == 2 * cost
+
+    @pytest.mark.anyio
+    async def test_heavy_owner_cannot_draw_bucket_below_reserve(
+        self, registry, sample_peers, monkeypatch
+    ):
+        sent_messages: list[tuple[str, bytes]] = []
+        router, cost = self._fanout_setup(
+            registry,
+            monkeypatch,
+            sent_messages,
+            tokens_in_message_units=6,
+            reserve_in_message_units=5,
+        )
+        self._mark_heavy(router, registry, ["peer0", "peer1"])
+
+        await self._broadcast_from(router, registry, "peer0")
+        assert len(sent_messages) == 4
+        assert router._public_outgoing_bucket.tokens == 5 * cost
+
+        await self._broadcast_from(router, registry, "peer1")
+        assert len(sent_messages) == 4
+        assert router._public_outgoing_bucket.tokens == 5 * cost
+
+    @pytest.mark.anyio
+    async def test_single_sender_can_drain_bucket_fully(self, registry, sample_peers, monkeypatch):
+        sent_messages: list[tuple[str, bytes]] = []
+        router, cost = self._fanout_setup(
+            registry,
+            monkeypatch,
+            sent_messages,
+            tokens_in_message_units=2,
+            reserve_in_message_units=5,
+        )
+
+        for _ in range(3):
+            await self._broadcast_from(router, registry, "peer0")
+
+        assert len(sent_messages) == 2 * 4
+        assert router._public_outgoing_bucket.tokens == 0
+
+    @pytest.mark.anyio
+    async def test_fanout_tracker_is_removed_with_peer(self, registry, sample_peers, monkeypatch):
+        sent_messages: list[tuple[str, bytes]] = []
+        router, _cost = self._fanout_setup(
+            registry,
+            monkeypatch,
+            sent_messages,
+            tokens_in_message_units=10,
+            reserve_in_message_units=5,
+        )
+        await self._broadcast_from(router, registry, "peer0")
+        await self._broadcast_from(router, registry, "peer1")
+        await self._broadcast_from(router, registry, "peer2")
+        assert {owner[0] for owner in router._public_fanout_rates} == {"peer0", "peer1", "peer2"}
+
+        connection_id = registry.get_connection_id("peer0")
+        assert connection_id is not None
+        router.remove_peer_offers("peer0", connection_id)
+        router.remove_peer_offers("peer1")
+
+        assert {owner[0] for owner in router._public_fanout_rates} == {"peer2"}
+
+    def test_fanout_rate_decays_with_time(self):
+        rate = _FanoutRate(rate=600.0, updated_at=0.0)
+
+        assert rate.decayed(0.0) == 600.0
+        assert rate.decayed(60.0) == pytest.approx(600.0 / math.e)
+        rate.add(60.0, 6000)
+        assert rate.rate == pytest.approx(600.0 / math.e + 100.0)
+
     @pytest.mark.anyio
     async def test_private_messages_bypass_public_byte_budgets(self, registry, sample_peers):
         sent_messages: list[MessageType] = []
@@ -1153,6 +1296,118 @@ class TestChunkedPeerlist:
         envelope = MessageEnvelope.from_bytes(sent_messages[0][1])
         assert envelope.message_type == MessageType.PEERLIST
         assert envelope.payload == ""
+
+
+def _peerlist_nicks(sent: list[bytes]) -> set[str]:
+    nicks: set[str] = set()
+    for data in sent:
+        payload = MessageEnvelope.from_bytes(data).payload
+        nicks.update(entry.split(";")[0] for entry in payload.split(",") if entry)
+    return nicks
+
+
+def _register_peer(registry: PeerRegistry, index: int) -> PeerInfo:
+    peer = PeerInfo(
+        nick=f"snap{index:02d}",
+        onion_address=f"{'abcdefghijklmnopqrstuvwxyz234567'[index % 32] * 56}.onion",
+        port=5222,
+        network=NetworkType.MAINNET,
+        status=PeerStatus.HANDSHAKED,
+    )
+    registry.register(peer)
+    return peer
+
+
+class TestPeerlistSnapshot:
+    """Concurrent GETPEERLIST requests share one built list."""
+
+    @pytest.mark.anyio
+    async def test_concurrent_requests_build_the_list_once(
+        self, registry: PeerRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for index in range(30):
+            _register_peer(registry, index)
+        builds = 0
+        original = registry.get_peerlist_for_network
+
+        def counting(network: NetworkType) -> list[tuple[str, str]]:
+            nonlocal builds
+            builds += 1
+            return original(network)
+
+        monkeypatch.setattr(registry, "get_peerlist_for_network", counting)
+        sent: dict[int, list[bytes]] = {}
+
+        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+            sent.setdefault(int(peer_key), []).append(data)
+            await asyncio.sleep(0)
+
+        router = MessageRouter(peer_registry=registry, send_callback=mock_send)
+
+        await asyncio.gather(
+            *(router.send_peerlist(str(i), NetworkType.MAINNET) for i in range(50))
+        )
+
+        assert builds == 1
+        expected = {f"snap{index:02d}" for index in range(30)}
+        assert all(_peerlist_nicks(messages) == expected for messages in sent.values())
+        assert len(sent) == 50
+
+    @pytest.mark.anyio
+    async def test_registry_changes_are_served_after_the_reuse_window(
+        self, registry: PeerRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = [1000.0]
+        monkeypatch.setattr("directory_server.message_router.time.monotonic", lambda: clock[0])
+        sent: list[bytes] = []
+
+        async def mock_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+            sent.append(data)
+
+        router = MessageRouter(peer_registry=registry, send_callback=mock_send)
+        first = _register_peer(registry, 0)
+        await router.send_peerlist("requester", NetworkType.MAINNET)
+
+        # An unchanged registry keeps serving the same list indefinitely.
+        clock[0] += 3600
+        sent.clear()
+        await router.send_peerlist("requester", NetworkType.MAINNET)
+        assert _peerlist_nicks(sent) == {first.nick}
+
+        joined = _register_peer(registry, 1)
+        clock[0] += 3
+        sent.clear()
+        await router.send_peerlist("requester", NetworkType.MAINNET)
+        assert _peerlist_nicks(sent) == {first.nick, joined.nick}
+
+        registry.unregister(first.nick)
+        clock[0] += 3
+        sent.clear()
+        await router.send_peerlist("requester", NetworkType.MAINNET)
+        assert _peerlist_nicks(sent) == {joined.nick}
+
+    @pytest.mark.anyio
+    async def test_slow_reader_is_abandoned_at_the_send_deadline(
+        self, registry: PeerRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("directory_server.message_router._PEERLIST_SEND_DEADLINE_SEC", 0.2)
+        for index in range(30):
+            _register_peer(registry, index)
+        sends = 0
+
+        async def stalled_send(peer_key: str, data: bytes, connection_id: str | None) -> None:
+            nonlocal sends
+            sends += 1
+            if sends > 1:
+                await asyncio.sleep(3600)
+
+        router = MessageRouter(peer_registry=registry, send_callback=stalled_send)
+
+        await asyncio.wait_for(
+            router.send_peerlist("slow", NetworkType.MAINNET, chunk_size=10), timeout=5
+        )
+
+        assert sends == 2
 
 
 class TestPingPongRouting:

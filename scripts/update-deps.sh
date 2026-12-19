@@ -69,13 +69,16 @@ if [ "$UPDATE_PROD" = true ]; then
     echo "Updating production dependencies..."
     echo ""
 
+    # Images and the installer combine several component locks in one pip install,
+    # so each lock is constrained by the locks compiled before it.
+    constraints=()
     for dir in $PACKAGES; do
         echo "=== $dir ==="
         cd "$dir"
 
         if [ "$dir" = "jmcore" ]; then
             # jmcore has no local deps, compile directly
-            run_pip_compile -U --strip-extras --generate-hashes pyproject.toml -o requirements.txt
+            run_pip_compile -U --strip-extras --generate-hashes "${constraints[@]}" pyproject.toml -o requirements.txt
         else
             # For other packages, we need to temporarily remove local package references
             # from pyproject.toml because pip-compile can't resolve them from PyPI.
@@ -89,27 +92,35 @@ if [ "$UPDATE_PROD" = true ]; then
             sed -i '/^[[:space:]][[:space:]]*"jm-taker"/d' pyproject.toml
 
             # Compile
-            run_pip_compile -U --strip-extras --generate-hashes pyproject.toml -o requirements.txt
+            run_pip_compile -U --strip-extras --generate-hashes "${constraints[@]}" pyproject.toml -o requirements.txt
 
             # Restore original pyproject.toml
             mv pyproject.toml.bak pyproject.toml
         fi
 
         cd ..
+        constraints+=(-c "../$dir/requirements.txt")
         echo ""
     done
+
+    if [[ -z "${JMNG_PACKAGES:-}" ]]; then
+        echo "=== build tooling ==="
+        run_pip_compile -U --strip-extras --generate-hashes --allow-unsafe requirements-build.in -o requirements-build.txt
+        echo ""
+    fi
 fi
 
 if [ "$UPDATE_DEV" = true ]; then
     echo "Updating development dependencies..."
     echo ""
 
+    constraints=()
     for dir in $PACKAGES; do
         echo "=== $dir (dev) ==="
         cd "$dir"
 
         if [ "$dir" = "jmcore" ]; then
-            run_pip_compile -U --strip-extras --generate-hashes --extra dev pyproject.toml -o requirements-dev.txt
+            run_pip_compile -U --strip-extras --generate-hashes --extra dev "${constraints[@]}" pyproject.toml -o requirements-dev.txt
         else
             cp pyproject.toml pyproject.toml.bak
             sed -i '/^[[:space:]][[:space:]]*"jmcore"/d' pyproject.toml
@@ -118,13 +129,14 @@ if [ "$UPDATE_DEV" = true ]; then
             sed -i '/^[[:space:]][[:space:]]*"jm-taker"/d' pyproject.toml
 
             # Compile dev deps
-            run_pip_compile -U --strip-extras --generate-hashes --extra dev pyproject.toml -o requirements-dev.txt
+            run_pip_compile -U --strip-extras --generate-hashes --extra dev "${constraints[@]}" pyproject.toml -o requirements-dev.txt
 
             # Restore original
             mv pyproject.toml.bak pyproject.toml
         fi
 
         cd ..
+        constraints+=(-c "../$dir/requirements-dev.txt")
         echo ""
     done
 
@@ -157,7 +169,7 @@ echo "All dependencies updated successfully"
 echo "========================================="
 echo ""
 echo "Next steps:"
-echo "  1. Review changes: git diff */requirements*.txt requirements-docs.txt requirements-security.in requirements-security.txt flatpak/org.joinmarketng.JamNG.yml docker-compose.yml tests/test_jmwalletd_dockerfile.py .github/workflows/ci.yaml docs/install-advanced.md"
+echo "  1. Review changes: git diff */requirements*.txt requirements-build.in requirements-build.txt requirements-docs.txt requirements-security.in requirements-security.txt flatpak/org.joinmarketng.JamNG.yml docker-compose.yml tests/test_jmwalletd_dockerfile.py .github/workflows/ci.yaml docs/install-advanced.md"
 echo "  2. Test locally: pip install -r <package>/requirements-dev.txt"
 echo "  3. Run tests: pytest"
 echo "  4. Commit: git add -p && git commit"

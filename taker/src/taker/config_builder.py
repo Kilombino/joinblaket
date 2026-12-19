@@ -40,6 +40,7 @@ def build_taker_config_kwargs(
     mixdepth: int = 0,
     counterparties: int | None = None,
     select_utxos: bool = False,
+    select_makers: bool = False,
     # CLI overrides (None means use settings value)
     network: NetworkType | None = None,
     bitcoin_network: NetworkType | None = None,
@@ -66,6 +67,7 @@ def build_taker_config_kwargs(
     require_quantized_cj_fees: bool | None = None,
     round_up_cj_fees: bool | None = None,
     equalize_cj_fees: bool | None = None,
+    max_maker_replacement_attempts: int | None = None,
 ) -> dict[str, Any]:
     """
     Resolve unified settings plus overrides into ``TakerConfig`` kwargs.
@@ -293,10 +295,15 @@ def build_taker_config_kwargs(
         "tx_broadcast": broadcast_policy,
         "broadcast_peer_count": settings.taker.broadcast_peer_count,
         "minimum_makers": effective_minimum_makers,
-        "max_maker_replacement_attempts": settings.taker.max_maker_replacement_attempts,
+        "max_maker_replacement_attempts": (
+            max_maker_replacement_attempts
+            if max_maker_replacement_attempts is not None
+            else settings.taker.max_maker_replacement_attempts
+        ),
         "rescan_interval_sec": settings.taker.rescan_interval_sec,
         "pending_tx_abandon_hours": settings.taker.pending_tx_abandon_hours,
         "select_utxos": select_utxos,
+        "select_makers": select_makers,
         "taker_utxo_age": settings.taker.taker_utxo_age,
         "taker_utxo_retries": settings.taker.taker_utxo_retries,
         "taker_utxo_amtpercent": settings.taker.taker_utxo_amtpercent,
@@ -315,6 +322,7 @@ def build_taker_config(
     mixdepth: int = 0,
     counterparties: int | None = None,
     select_utxos: bool = False,
+    select_makers: bool = False,
     # CLI overrides (None means use settings value)
     network: NetworkType | None = None,
     bitcoin_network: NetworkType | None = None,
@@ -341,6 +349,7 @@ def build_taker_config(
     require_quantized_cj_fees: bool | None = None,
     round_up_cj_fees: bool | None = None,
     equalize_cj_fees: bool | None = None,
+    max_maker_replacement_attempts: int | None = None,
 ) -> TakerConfig:
     """
     Build TakerConfig from unified settings with CLI overrides.
@@ -357,6 +366,7 @@ def build_taker_config(
             mixdepth=mixdepth,
             counterparties=counterparties,
             select_utxos=select_utxos,
+            select_makers=select_makers,
             network=network,
             bitcoin_network=bitcoin_network,
             data_dir=data_dir,
@@ -382,5 +392,6 @@ def build_taker_config(
             require_quantized_cj_fees=require_quantized_cj_fees,
             round_up_cj_fees=round_up_cj_fees,
             equalize_cj_fees=equalize_cj_fees,
+            max_maker_replacement_attempts=max_maker_replacement_attempts,
         )
     )

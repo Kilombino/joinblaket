@@ -22,7 +22,7 @@ Install and enable [prek](https://github.com/j178/prek) to run checks automatica
 
 ```bash
 pip install prek
-prek install
+prek install -t pre-commit -t commit-msg
 ```
 
 Run all checks manually:
@@ -87,6 +87,12 @@ Full orchestrated suite (unit + Docker-backed suites, in parallel):
 ```
 
 When selecting Docker-marked tests manually, use `--fail-on-skip`.
+
+The `release-compat` suite runs CoinJoins that mix this tree with the last
+published release (maker and taker images). It blocks CI like the other suites.
+If a change intentionally breaks compatibility with the previous release, mark
+the affected test `xfail` with the issue reference and explain the break in the
+commit, instead of deleting the test. See `tests/e2e/README.md` for details.
 
 ### Rootless Docker Port Forwarding
 
@@ -197,7 +203,9 @@ commit the resulting changes manually before bumping the version:
 `scripts/update-deps.sh` also advances the maintained `python-bitcointx` release
 wheel URL and SHA-256 pin everywhere it is referenced before regenerating locks.
 Its default and `--dev-only` modes regenerate both documentation and security-tool
-locks. The security input allows newer `pip-audit` versions, while its generated
+locks. Images and the installer install several component locks together, so each
+component lock is constrained by the locks compiled before it (starting with
+`jmcore`). A compile failure there means two components need incompatible versions. The security input allows newer `pip-audit` versions, while its generated
 lock keeps exact versions and hashes for reproducible CI installations.
 
 From the repository root, in an activated development environment:
@@ -293,7 +301,10 @@ manager: once the remaining signatures land on `main`,
 `promote-release.yaml` runs `verify-release.sh` (manifest signature quorum
 with local-manifest layer cross-check, installer signature quorum, installer
 asset vs release commit, registry digests) and automatically promotes the
-release to the published latest release.
+release to the published latest release. The same workflow publishes the stable
+Docker tags (`X.Y.Z`, `X.Y`, `latest`) by digest from the verified manifest;
+the release workflow itself only pushes the scanned `release-candidate-<sha>`
+images.
 
 The version bump also compares the bundled `config.toml.template` with the
 previous release. It adds the complete commented diff to the changelog, or an

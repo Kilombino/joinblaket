@@ -1001,6 +1001,20 @@ test.describe("fidelity bond certificate expiry", () => {
     }
   });
 
+  test("modal amount uses the first bond with an identical claim", async ({ page }) => {
+    const body = bondPayload(BOND_EXPIRY) as any;
+    body.fidelitybonds.push({ ...body.fidelitybonds[0], amount: 300_000_000 });
+    const server = await openChart(page, body);
+    try {
+      await page.locator(".bond-value-clickable").click();
+      await expect(page.locator("#bond-amount")).toHaveText(
+        "100,000,000 sats (1.00000000 BTC)",
+      );
+    } finally {
+      server.close();
+    }
+  });
+
   test("modal amount matches the complete script claim", async ({ page }) => {
     const body = bondPayload(BOND_EXPIRY) as any;
     body.fidelitybonds.unshift({
@@ -1014,6 +1028,39 @@ test.describe("fidelity bond certificate expiry", () => {
       await page.locator(".bond-value-clickable").click();
       await expect(page.locator("#bond-amount")).toHaveText(
         "100,000,000 sats (1.00000000 BTC)",
+      );
+    } finally {
+      server.close();
+    }
+  });
+});
+
+test.describe("directory metadata", () => {
+  test("a non-string MOTD is ignored without breaking the page", async ({ page }) => {
+    const directory = (motd: unknown) => ({
+      offer_count: 1,
+      connected: true,
+      proto_ver_min: 5,
+      proto_ver_max: 5,
+      motd,
+    });
+    const server = await openChart(
+      page,
+      payload(DEFAULT_OFFERS, {
+        directory_stats: {
+          "texta.onion:5222": directory("Welcome to the directory"),
+          "arraya.onion:5222": directory(["not", "text"]),
+          "objecta.onion:5222": directory({ html: "<b>x</b>" }),
+        },
+      }),
+    );
+
+    try {
+      await expect(page.locator(".directory-item")).toHaveCount(3);
+      await expect(page.locator(".directory-motd")).toHaveCount(1);
+      await expect(page.locator(".directory-motd")).toHaveAttribute(
+        "title",
+        "Welcome to the directory",
       );
     } finally {
       server.close();

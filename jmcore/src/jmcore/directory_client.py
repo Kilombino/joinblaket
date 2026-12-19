@@ -16,6 +16,7 @@ import contextlib
 import json
 import struct
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -24,7 +25,7 @@ from typing import Any
 from loguru import logger
 
 from jmcore.btc_script import mk_freeze_script, redeem_script_to_p2wsh_script
-from jmcore.crypto import NickIdentity, verify_fidelity_bond_proof
+from jmcore.crypto import NickIdentity, verify_fidelity_bond_proof, verify_signed_privmsg
 from jmcore.models import FidelityBond, Offer, OfferType, wire_network
 from jmcore.network import (
     ONION_HOSTID,
@@ -140,7 +141,10 @@ MAX_COLLECTED_MESSAGE_BYTES = 32 * 1024 * 1024
 MAX_INFLIGHT_PEERLIST_CHUNKS = 1_024
 MAX_INFLIGHT_PEERLIST_BYTES = 8 * 1024 * 1024
 MAX_RETAINED_OFFERS = 10_000
+MAX_RETAINED_OFFERS_PER_NICK = 256
 MAX_RETAINED_PEERS = 20_000
+# The MOTD is free text from the directory, kept only for display.
+MAX_DIRECTORY_MOTD_CHARS = 1_024
 MAX_NICK_UTF8_BYTES = MAX_PEERLIST_NICK_UTF8_BYTES
 MAX_LOCATION_UTF8_BYTES = MAX_PEERLIST_LOCATION_UTF8_BYTES
 
@@ -314,6 +318,7 @@ class DirectoryClient:
         self.hostid = host
         # Offers indexed by (counterparty, oid) with timestamp metadata
         self.offers: dict[tuple[str, int], OfferWithTimestamp] = {}
+        self._offer_counts: Counter[str] = Counter()
         # Bonds indexed by outpoint, locktime, and UTXO public key claim.
         self.bonds: dict[str, FidelityBond] = {}
         # Reverse index: bond claim key -> set of (counterparty, oid) keys that use this bond
@@ -703,7 +708,9 @@ class DirectoryClient:
         self.directory_peerlist_features = dir_features.get(FEATURE_PEERLIST_FEATURES, False)
 
         # Store directory metadata
-        self.directory_motd = handshake_response.get("motd")
+        # Display-only text from an untrusted peer: drop non-strings and bound it.
+        motd = handshake_response.get("motd")
+        self.directory_motd = motd[:MAX_DIRECTORY_MOTD_CHARS] if isinstance(motd, str) else None
         self.directory_nick = handshake_response.get("nick")
         self.directory_proto_ver_min = dir_ver_min
         self.directory_proto_ver_max = dir_ver_max
@@ -1911,6 +1918,12 @@ class DirectoryClient:
                                 logger.debug("Dropping message from invalid JoinMarket nick")
                                 continue
 
+                            result = self._parse_offer_from_message(
+                                rest, from_nick, to_nick, msg_type
+                            )
+                            if msg_type == MessageType.PRIVMSG.value and result is None:
+                                continue
+
                             # Accept PUBLIC broadcasts or messages addressed to us
                             if to_nick == "PUBLIC" or to_nick == self.nick:
                                 # If we don't have features for this peer, it's a new peer.
@@ -1958,10 +1971,6 @@ class DirectoryClient:
                                 if msg_type == MessageType.PUBMSG.value and to_nick == "PUBLIC":
                                     self._handle_public_offer_cancellation(rest, from_nick)
 
-                                # Parse offer announcements
-                                result = self._parse_offer_from_message(
-                                    rest, from_nick, to_nick, msg_type
-                                )
                                 if result is not None:
                                     offer, bond_data, _neutrino_compat = result
                                     if not self._cache_offer_announcement(
@@ -2076,9 +2085,19 @@ class DirectoryClient:
             logger.debug("Dropping offer from invalid JoinMarket nick")
             return None
 
+        if msg_type == MessageType.PRIVMSG.value:
+            if to_nick != self.nick:
+                return None
+            valid, command, data = verify_signed_privmsg(from_nick, rest, ONION_HOSTID)
+            if not valid:
+                return None
+            rest = f"{command} {data}"
+        elif msg_type != MessageType.PUBMSG.value or to_nick != "PUBLIC":
+            return None
+
         offer_types = ["sw0absoffer", "sw0reloffer", "swabsoffer", "swreloffer"]
         for offer_type in offer_types:
-            if not rest.startswith(offer_type):
+            if not rest.startswith(offer_type + " "):
                 continue
 
             # Split on '!' to extract flags (neutrino, tbond)
@@ -2199,6 +2218,12 @@ class DirectoryClient:
                     )
                     return False
 
+        if (
+            old_offer_data is None
+            and self._offer_counts[offer_key[0]] >= MAX_RETAINED_OFFERS_PER_NICK
+        ):
+            return False
+
         # Never evict an unrelated cached offer to make room for a newly seen
         # one. Existing keys remain updateable at the limit.
         if old_offer_data is None and len(self.offers) >= MAX_RETAINED_OFFERS:
@@ -2258,6 +2283,8 @@ class DirectoryClient:
         self.offers[offer_key] = OfferWithTimestamp(
             offer=offer, received_at=current_time, bond_utxo_key=bond_utxo_key
         )
+        if old_offer_data is None:
+            self._offer_counts[offer_key[0]] += 1
         return True
 
     def _remove_offer(self, offer_key: tuple[str, int]) -> bool:
@@ -2265,6 +2292,9 @@ class DirectoryClient:
         offer_data = self.offers.pop(offer_key, None)
         if offer_data is None:
             return False
+        self._offer_counts[offer_key[0]] -= 1
+        if self._offer_counts[offer_key[0]] <= 0:
+            del self._offer_counts[offer_key[0]]
 
         bond_utxo_key = offer_data.bond_utxo_key
         if bond_utxo_key is not None:

@@ -64,6 +64,7 @@ def _offer(
 async def test_stalled_directory_does_not_block_healthy_offers() -> None:
     stalled = DirectoryClient("stalled", 1234, "regtest")
     stalled.connection = AsyncMock()
+    stalled.connection.abort = MagicMock()
     stalled.directory_peerlist_features = True
     stalled._peerlist_timeout = 0.03
     stalled._peerlist_chunk_timeout = 0.02
@@ -148,6 +149,49 @@ async def test_fetch_orderbook_merges_positive_feature_evidence(
     assert offers[0].features == {"neutrino_compat": True, "peerlist_features": True}
     assert offers[0].neutrino_compat is True
     assert renewed.features == {"neutrino_compat": False, "peerlist_features": False}
+
+
+@pytest.mark.asyncio
+async def test_fetch_orderbook_evicts_directory_client_whose_transport_died() -> None:
+    """A fetch failure that tore the transport down must not stay routable."""
+    dead = MagicMock()
+    dead.connection = None
+    dead.fetch_orderbooks = AsyncMock(side_effect=ConnectionError("message limit exceeded"))
+    alive = MagicMock()
+    alive.fetch_orderbooks = AsyncMock(return_value=([], []))
+    mdc = _make_client(clients={"dead": dead, "alive": alive})
+
+    offers = await mdc.fetch_orderbook(max_wait=0, min_wait=0, quiet_period=0)
+
+    assert offers == []
+    assert list(mdc.clients) == ["alive"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_orderbook_aborts_failed_directory_client_with_open_transport() -> None:
+    """Eviction must neither depend on nor wait for the failed directory's transport."""
+    client = DirectoryClient("stalled", 1234, "regtest")
+    connection = AsyncMock()
+    connection.is_connected = MagicMock(return_value=True)
+    connection.abort = MagicMock()
+
+    async def stalled_send(_data: bytes) -> None:
+        await asyncio.Event().wait()
+
+    connection.send.side_effect = stalled_send
+    client.connection = connection
+    client.get_peerlist_with_features = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    mdc = _make_client()
+    mdc.clients = {"stalled": client}
+
+    async with asyncio.timeout(0.8):
+        offers = await mdc.fetch_orderbook(max_wait=0.03, min_wait=0, quiet_period=0)
+
+    assert offers == []
+    assert mdc.clients == {}
+    assert client.connection is None
+    connection.abort.assert_called_once_with()
+    connection.close.assert_not_awaited()
 
 
 def test_bind_session_returns_none_when_no_directories():
