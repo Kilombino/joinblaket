@@ -72,7 +72,7 @@ async def test_valid_destination_proceeds_to_orderbook(tmp_path: Path) -> None:
     taker.directory_client.fetch_orderbook.assert_awaited_once()
 
 
-def test_xbt_build_refuses_a_bitcoin_network_other_than_the_protocol_network(tmp_path: Path) -> None:
+def test_xbt_build_refuses_bitcoin_network_other_than_network(tmp_path: Path) -> None:
     """XBT build: upstream's test checks a destination against bitcoin_network when it differs
     from the protocol network. Here the two must be the same (config.py refuses otherwise), so
     no taker can be made that would check against another chain's addresses."""
@@ -81,7 +81,7 @@ def test_xbt_build_refuses_a_bitcoin_network_other_than_the_protocol_network(tmp
 
 
 @pytest.mark.asyncio
-async def test_destination_of_another_network_is_refused_before_contacting_makers(tmp_path: Path) -> None:
+async def test_destination_of_another_network_refused_before_makers(tmp_path: Path) -> None:
     """The check upstream's test was after, with both networks equal: a regtest address on a
     testnet taker never reaches the makers."""
     taker = _make_taker(tmp_path, network=NetworkType.TESTNET, bitcoin_network=NetworkType.TESTNET)
