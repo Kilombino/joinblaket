@@ -139,6 +139,48 @@ set it, all with a bot token from @BotFather and the chat id:
 * Any Apprise URL: `NOTIFICATIONS__URLS='["tgram://TOKEN/CHAT"]'` and
   `NOTIFICATIONS__ENABLED=true` (this wins over the two variables above).
 
+### Upstream 0.45.0 (0.45.0-xbt1)
+
+Upstream 0.45.0 merged into `xbt` (a merge, as with 0.44.1). Upstream's release was
+still waiting for its second signature when this one was made; m0wer's signature
+over the 0.45.0 manifest (commit `40744ec2`) was checked against the key in the
+project's `signatures/trusted-keys.txt`. Nothing changes for BLAKE2b: no new
+dependencies (only newer versions), no new outside services by default, and the
+signing code (`0x21`) is untouched. All of JoinBlaket's own changes carry over as
+they were (one maker is enough, makers only with a bond, the four directories,
+the RPC filter, Telegram notices, Earn auto-resume, the jar 0 switch, the largest
+CoinJoin, failure codes). What upstream brings:
+
+* Directory servers: a peer can no longer hold large amounts of unparsed input in
+  memory, concurrent peer-list requests and rate-limited messages are cheap to
+  refuse, a few busy peers cannot starve other makers' offers, and malformed
+  MOTDs are dropped.
+* Makers: bounded memory for rate limiting, direct connections kept for takers at
+  the socket limit, fee floors checked against the estimated signed size of the
+  real transaction (the `0x21` signature is the same size as `0x01`), and a
+  restarted taker may retry with the same PoDLE commitment.
+* Takers: a destination address of another network is refused before any maker
+  is contacted (with `bitcoin_network` equal to `network`, as this build
+  requires), self-broadcast when makers accept the broadcast but the transaction
+  never shows, no "Not connected" failure when a directory drops mid-round,
+  unresponsive makers are skipped for the current run only, and the CLI can pick
+  makers by hand (`jm-taker coinjoin --maker`, `--select-makers`).
+* Logs: the CoinJoin destination, account descriptors and mnemonic words are no
+  longer printed.
+* The orderbook watcher ignores unauthenticated private offers and bounds its
+  requests and refreshes.
+
+Checked on the BLAKE2b regtest lab: CoinJoins from the CLI and through jmwalletd
+(Jam's path), all inputs signed `0x21`, bonds verified on our own node; and mixed
+rounds with two 0.44.1-xbt7 makers and two 0.45.0 makers, with a 0.45.0 taker and
+a 0.44.1-xbt7 taker, through a 0.44.1-xbt7 directory and through a 0.45.0 one:
+every round with the four makers. Nothing needs updating at the same time.
+
+Note: since 0.45.0, a maker whose offer changed re-announces it after a random
+delay of up to ten minutes (privacy). A taker that asks for more than a maker can
+still fill in that window gets one maker fewer; `minimum_makers = 1` lets the
+CoinJoin go on with the rest.
+
 ### A fourth directory (0.44.1-xbt7)
 
 * The image now lists four BLAKE2b directories: ours, the two run by trusted
