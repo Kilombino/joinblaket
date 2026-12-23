@@ -250,6 +250,16 @@ the change goes back to jar 0 as in any CoinJoin.
 * Nothing changes for makers or directories. Without `input_utxos` both
   endpoints answer as before. An older engine ignores the new query
   parameter (no `input_count`), and Jam then keeps the usual jar 0 limit.
+* Jam (v2.0.0-beta.4-xbt15) says it in the confirmation dialog too and lists
+  the coins. Checked on the BLAKE2b regtest lab with a 0.45.0-xbt1 maker:
+  three 300,000-sat deposits in jar 0, a 100,000-sat CoinJoin with the box
+  spent all three, all inputs `0x21`, the change back in jar 0, the bond
+  untouched; without the box the same jar still refuses 350,000 sats with
+  `md0_no_merge`.
+
+Also in Jam v2.0.0-beta.4-xbt15: in **Select UTXOs** (Send page), the
+**Details** button of a coin closed the dialog instead of opening the coin's
+details (it submitted the dialog's form). Upstream Jam has the same bug.
 
 ### A switch for Earn auto-resume (0.44.1-xbt4)
 
