@@ -228,6 +228,38 @@ jar 0 (Apricot) deposits in one CoinJoin**, off by default
   `GET`/`POST /api/v1/xbt/maker-md0` (logged in); with no file, the
   configured `maker.allow_mixdepth_zero_merge` applies.
 
+### Sweeps that follow coin control, several jars in one direct send (0.45.0-xbt4)
+
+Jam v2.0.0-beta.4-xbt17 plus one engine change (`multi_jar`).
+
+* **Sweep follows the freeze state.** Upstream Jam pins the jar's coins
+  (`input_utxos`) and the amount when "Sweep" is clicked. Freezing coins
+  afterwards ("Select UTXOs", jar details) left the old total on screen and
+  the engine refused the send ("Input UTXO … is frozen"); unfreezing them
+  silently swept less. Now the amount and the pinned coins follow every
+  change: the unfrozen coins of the jar, never a fidelity bond, the amount
+  being exactly their sum. The confirmation lists "Coins spent (N)" (outpoint,
+  address, value); a coin frozen or spent while it is open is marked and
+  Confirm is disabled. The Send page says how many coins of the jar are
+  frozen and that they stay frozen; the toast after "Select UTXOs" says the
+  selected coins stay spendable and the others are frozen.
+* **Direct send with coins of several jars** (off by default, only without
+  CoinJoin). `POST /taker/direct-send` takes `"multi_jar": true`: then
+  `input_utxos` may come from several mixdepths. Each input must belong to the
+  wallet, be unfrozen, confirmed, not reserved by an in-flight CoinJoin and
+  never a fidelity bond (locked or expired); there is no fallback. `mixdepth`
+  is the jar that gets the change and must hold one of the inputs (Jam sends
+  the lowest jar of the inputs); amount `0` sweeps exactly the listed coins.
+  The engine advertises it as `xbt_multi_jar_direct_send` in
+  `/jam/api/v0/features` and Jam shows "Combine coins from several jars" only
+  then, with a warning: a transaction with coins of several jars shows
+  publicly that they belong to the same owner. Older Jam never sends the
+  field; an older engine ignores it and still refuses inputs outside
+  `mixdepth`.
+* **Earn: "How does Earn use my jars?"**, a short collapsed explanation (one
+  jar per CoinJoin, offer up to the biggest jar, output to the next jar,
+  change and fee stay, jars never merged, the jar 0 switch).
+
 ### Sending to the source jar, grouped amounts (0.45.0-xbt3)
 
 Jam-only release (v2.0.0-beta.4-xbt16); the engine is the same as 0.45.0-xbt2.
