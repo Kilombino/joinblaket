@@ -20,13 +20,13 @@ class TestFeatures:
         response = app.get("/jam/api/v0/features")
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("application/json")
-        assert response.json() == {"features": {"logs": True}}
+        assert response.json() == {"features": {"logs": True, "xbt_multi_jar_direct_send": True}}
 
     def test_served_before_spa_fallback(self, app_with_jam_assets: TestClient) -> None:
         response = app_with_jam_assets.get("/jam/api/v0/features")
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("application/json")
-        assert response.json() == {"features": {"logs": True}}
+        assert response.json() == {"features": {"logs": True, "xbt_multi_jar_direct_send": True}}
 
 
 class TestLog:

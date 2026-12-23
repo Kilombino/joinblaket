@@ -205,6 +205,7 @@ async def direct_send(
             input_utxos=body.input_utxos,
             rbf=body.rbf,
             authorization_check=authorization_check,
+            multi_jar=body.multi_jar,
         )
     except (InvalidToken, WalletNotFound, NoWalletFound):
         raise

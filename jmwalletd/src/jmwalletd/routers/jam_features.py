@@ -24,8 +24,12 @@ router = APIRouter()
 
 @router.get("/features", operation_id="jamfeatures")
 async def get_features() -> JSONResponse:
-    """Optional features this backend offers (Jam's legacy object form)."""
-    return JSONResponse(content={"features": {"logs": True}})
+    """Optional features this backend offers (Jam's legacy object form).
+
+    JoinBlaket: ``xbt_multi_jar_direct_send`` = the direct-send request takes
+    ``multi_jar`` (inputs from several jars); Jam offers that option only then.
+    """
+    return JSONResponse(content={"features": {"logs": True, "xbt_multi_jar_direct_send": True}})
 
 
 @router.get("/log/{file_name}", operation_id="jamlog", response_class=PlainTextResponse)

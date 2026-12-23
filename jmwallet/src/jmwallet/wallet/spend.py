@@ -452,6 +452,72 @@ async def resolve_input_utxos(
     return utxos, locktime_cutoff
 
 
+async def resolve_multi_jar_input_utxos(
+    *,
+    wallet: WalletService,
+    change_mixdepth: int,
+    input_utxos: list[str],
+) -> list[UTXOInfo]:
+    """JoinBlaket: resolve explicit ``txid:vout`` strings from SEVERAL mixdepths.
+
+    Used by a direct send that combines coins of several jars on purpose
+    (``multi_jar``). Every listed outpoint must belong to this wallet in any
+    mixdepth, be unfrozen, confirmed, not reserved by an in-flight CoinJoin and
+    never a fidelity bond (locked or expired: bonds are spent from the Earn
+    page only). ``change_mixdepth`` receives the change, so it must be the
+    mixdepth of at least one of the inputs. There is no fallback: anything
+    unusable raises :class:`ValueError` naming the reason.
+
+    Returns the UTXOs in the order given.
+    """
+    if not input_utxos:
+        msg = "input_utxos must not be empty for a multi-jar direct send"
+        raise ValueError(msg)
+
+    outpoints: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for raw in input_utxos:
+        outpoint = parse_outpoint(raw)
+        if outpoint in seen:
+            msg = f"Duplicate input UTXO {outpoint[0]}:{outpoint[1]}"
+            raise ValueError(msg)
+        seen.add(outpoint)
+        outpoints.append(outpoint)
+
+    _ensure_direct_send_outpoints_unlocked(wallet, outpoints)
+    available: dict[tuple[str, int], UTXOInfo] = {}
+    for mixdepth in range(wallet.mixdepth_count):
+        for coin in await wallet.get_utxos(mixdepth):
+            available[(coin.txid, coin.vout)] = coin
+
+    utxos: list[UTXOInfo] = []
+    for txid, vout in outpoints:
+        utxo = available.get((txid, vout))
+        if utxo is None:
+            msg = f"Input UTXO {txid}:{vout} not found in this wallet"
+            raise ValueError(msg)
+        if utxo.is_fidelity_bond:
+            msg = (
+                f"Input UTXO {txid}:{vout} is a fidelity bond; a multi-jar send never spends bonds"
+            )
+            raise ValueError(msg)
+        if utxo.frozen:
+            msg = f"Input UTXO {txid}:{vout} is frozen; unfreeze it before spending"
+            raise ValueError(msg)
+        if utxo.confirmations < 1:
+            msg = (
+                f"Input UTXO {txid}:{vout} is unconfirmed; "
+                "a multi-jar send spends confirmed coins only"
+            )
+            raise ValueError(msg)
+        utxos.append(utxo)
+
+    if change_mixdepth not in {u.mixdepth for u in utxos}:
+        msg = f"The change mixdepth {change_mixdepth} must be the mixdepth of one of the inputs"
+        raise ValueError(msg)
+    return utxos
+
+
 async def _reconstruct_conflicted_input(
     wallet: WalletService,
     backend: BlockchainBackend,
@@ -763,6 +829,7 @@ async def prepare_direct_send(
     input_utxos: list[str] | None = None,
     rbf: bool = True,
     authorization_check: Callable[[], None] | None = None,
+    multi_jar: bool = False,
 ) -> SignedDirectTx:
     """Build and sign a direct-send transaction WITHOUT broadcasting.
 
@@ -774,6 +841,11 @@ async def prepare_direct_send(
     ``authorization_check`` lets a caller revoke preparation without coupling
     the wallet to its authorization system. It must be synchronous and raise
     on denial, including at the final pre-signing check.
+
+    JoinBlaket: with ``multi_jar`` the *input_utxos* may come from several
+    mixdepths (see :func:`resolve_multi_jar_input_utxos`: never bonds, frozen
+    or unconfirmed coins) and *mixdepth* is the jar that receives the change;
+    it must hold at least one of the inputs.
 
     Returns a :class:`SignedDirectTx` containing the signed hex and all
     metadata needed to broadcast and record a history entry. Callers that want
@@ -817,7 +889,14 @@ async def prepare_direct_send(
     # --- UTXO selection ---
     utxos: list[UTXOInfo]
     locktime_cutoff: int | None = None
-    if input_utxos is not None:
+    if multi_jar:
+        if input_utxos is None:
+            msg = "A multi-jar direct send needs input_utxos"
+            raise ValueError(msg)
+        utxos = await resolve_multi_jar_input_utxos(
+            wallet=wallet, change_mixdepth=mixdepth, input_utxos=input_utxos
+        )
+    elif input_utxos is not None:
         # Explicit coin control (issue #587): spend exactly what was listed,
         # including for sweeps, with no fallback to automatic selection.
         utxos, locktime_cutoff = await resolve_input_utxos(
@@ -973,6 +1052,7 @@ async def direct_send(
     max_fee_rate_sat_vb: float = DEFAULT_MAX_FEE_RATE_SAT_VB,
     input_utxos: list[str] | None = None,
     rbf: bool = True,
+    multi_jar: bool = False,
 ) -> DirectSendResult:
     """Build, sign, and broadcast a direct (non-CoinJoin) transaction.
 
@@ -1029,6 +1109,7 @@ async def direct_send(
         max_fee_rate_sat_vb=max_fee_rate_sat_vb,
         input_utxos=input_utxos,
         rbf=rbf,
+        multi_jar=multi_jar,
     )
 
     tx_bytes_len = len(bytes.fromhex(prepared.tx_hex))

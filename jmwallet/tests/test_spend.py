@@ -37,6 +37,7 @@ from jmwallet.wallet.spend import (
     prepare_direct_send,
     resolve_direct_send_locktime,
     resolve_input_utxos,
+    resolve_multi_jar_input_utxos,
     select_automatic_direct_send_inputs,
     select_spendable_utxos,
     select_sweep_input_utxos,
@@ -1971,3 +1972,167 @@ class TestDirectSendExplicitInputs:
         assert result.num_inputs == 1
         assert [i["outpoint"] for i in result.inputs] == [f"{'aa' * 32}:0"]
         backend.broadcast_transaction.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# JoinBlaket: multi-jar direct send (inputs from several mixdepths)
+# ---------------------------------------------------------------------------
+
+
+def _multi_jar_wallet(by_mixdepth: dict[int, list[UTXOInfo]]) -> MagicMock:
+    wallet = _make_mock_wallet([u for us in by_mixdepth.values() for u in us])
+    wallet.mixdepth_count = 5
+    wallet.get_utxos = AsyncMock(side_effect=lambda md: by_mixdepth.get(md, []))
+    wallet.utxo_cache = dict(by_mixdepth)
+    return wallet
+
+
+class TestMultiJarDirectSend:
+    """Direct send that combines coins of several jars on purpose (``multi_jar``)."""
+
+    MTP = 1_700_000_000
+
+    @staticmethod
+    def _coins() -> dict[int, list[UTXOInfo]]:
+        return {
+            0: [_make_utxo(txid="a0" * 32, value=100_000, mixdepth=0)],
+            2: [
+                _make_utxo(txid="a2" * 32, value=200_000, mixdepth=2),
+                _make_utxo(txid="f2" * 32, value=50_000, mixdepth=2, frozen=True),
+            ],
+            4: [_make_utxo(txid="a4" * 32, value=300_000, mixdepth=4)],
+        }
+
+    @pytest.mark.anyio
+    async def test_resolves_inputs_of_several_jars_in_order(self) -> None:
+        wallet = _multi_jar_wallet(self._coins())
+        ids = [f"{'a4' * 32}:0", f"{'a0' * 32}:0", f"{'a2' * 32}:0"]
+
+        utxos = await resolve_multi_jar_input_utxos(
+            wallet=wallet, change_mixdepth=0, input_utxos=ids
+        )
+
+        assert [u.outpoint for u in utxos] == ids
+        assert sorted({u.mixdepth for u in utxos}) == [0, 2, 4]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (_make_utxo(txid="b0" * 32, mixdepth=0, frozen=True), "is frozen"),
+            (_make_utxo(txid="b0" * 32, mixdepth=0, locktime=MTP - 1000), "fidelity bond"),
+            (_make_utxo(txid="b0" * 32, mixdepth=0, locktime=MTP + 10**8), "fidelity bond"),
+            (_make_utxo(txid="b0" * 32, mixdepth=0, confirmations=0), "unconfirmed"),
+        ],
+    )
+    async def test_refuses_frozen_bond_and_unconfirmed_coins(
+        self, extra: UTXOInfo, message: str
+    ) -> None:
+        coins = self._coins()
+        coins[0].append(extra)
+        wallet = _multi_jar_wallet(coins)
+
+        with pytest.raises(ValueError, match=message):
+            await resolve_multi_jar_input_utxos(
+                wallet=wallet,
+                change_mixdepth=0,
+                input_utxos=[f"{'a2' * 32}:0", extra.outpoint],
+            )
+
+    @pytest.mark.anyio
+    async def test_refuses_unknown_duplicate_locked_and_foreign_change_jar(self) -> None:
+        wallet = _multi_jar_wallet(self._coins())
+        a0, a2 = f"{'a0' * 32}:0", f"{'a2' * 32}:0"
+
+        with pytest.raises(ValueError, match="not found in this wallet"):
+            await resolve_multi_jar_input_utxos(
+                wallet=wallet, change_mixdepth=0, input_utxos=[a0, f"{'ee' * 32}:1"]
+            )
+        with pytest.raises(ValueError, match="Duplicate"):
+            await resolve_multi_jar_input_utxos(
+                wallet=wallet, change_mixdepth=0, input_utxos=[a0, a0]
+            )
+        with pytest.raises(ValueError, match="change mixdepth 3"):
+            await resolve_multi_jar_input_utxos(
+                wallet=wallet, change_mixdepth=3, input_utxos=[a0, a2]
+            )
+        with pytest.raises(ValueError, match="must not be empty"):
+            await resolve_multi_jar_input_utxos(wallet=wallet, change_mixdepth=0, input_utxos=[])
+        wallet.get_locked_input_outpoints.return_value = {("a2" * 32, 0)}
+        with pytest.raises(ValueError, match="locked by another in-flight CoinJoin"):
+            await resolve_multi_jar_input_utxos(
+                wallet=wallet, change_mixdepth=0, input_utxos=[a0, a2]
+            )
+
+    @pytest.mark.anyio
+    async def test_direct_send_spends_exactly_the_listed_coins_change_to_the_given_jar(
+        self,
+    ) -> None:
+        wallet = _multi_jar_wallet(self._coins())
+        backend = _make_mock_backend()
+        ids = [f"{'a0' * 32}:0", f"{'a2' * 32}:0", f"{'a4' * 32}:0"]
+
+        result = await prepare_direct_send(
+            wallet=wallet,
+            backend=backend,
+            mixdepth=0,
+            amount_sats=250_000,
+            destination=REGTEST_P2WPKH_ADDR,
+            fee_rate=1.0,
+            input_utxos=ids,
+            multi_jar=True,
+        )
+
+        assert sorted(f"{t}:{v}" for t, v in result.selected_utxos) == sorted(ids)
+        assert result.send_amount == 250_000
+        assert result.change_amount == 600_000 - 250_000 - result.fee
+        wallet.get_new_internal_address.assert_called_once_with(0)
+
+    @pytest.mark.anyio
+    async def test_multi_jar_sweep_has_no_change(self) -> None:
+        wallet = _multi_jar_wallet(self._coins())
+        ids = [f"{'a2' * 32}:0", f"{'a4' * 32}:0"]
+
+        result = await prepare_direct_send(
+            wallet=wallet,
+            backend=_make_mock_backend(),
+            mixdepth=2,
+            amount_sats=0,
+            destination=REGTEST_P2WPKH_ADDR,
+            fee_rate=1.0,
+            input_utxos=ids,
+            multi_jar=True,
+        )
+
+        assert result.num_inputs == 2
+        assert result.change_amount == 0
+        assert result.send_amount == 500_000 - result.fee
+        wallet.get_new_internal_address.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_needs_input_utxos(self) -> None:
+        with pytest.raises(ValueError, match="needs input_utxos"):
+            await prepare_direct_send(
+                wallet=_multi_jar_wallet(self._coins()),
+                backend=_make_mock_backend(),
+                mixdepth=0,
+                amount_sats=0,
+                destination=REGTEST_P2WPKH_ADDR,
+                fee_rate=1.0,
+                multi_jar=True,
+            )
+
+    @pytest.mark.anyio
+    async def test_without_multi_jar_inputs_of_another_jar_are_still_refused(self) -> None:
+        wallet = _multi_jar_wallet(self._coins())
+
+        with pytest.raises(ValueError, match="not the requested mixdepth 0"):
+            await prepare_direct_send(
+                wallet=wallet,
+                backend=_make_mock_backend(),
+                mixdepth=0,
+                amount_sats=0,
+                destination=REGTEST_P2WPKH_ADDR,
+                fee_rate=1.0,
+                input_utxos=[f"{'a0' * 32}:0", f"{'a2' * 32}:0"],
+            )

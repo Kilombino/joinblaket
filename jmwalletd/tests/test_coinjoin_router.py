@@ -362,6 +362,43 @@ class TestDirectSend:
 
         assert resp.status_code == 200
         assert mock_send.call_args.kwargs["input_utxos"] is None
+        # JoinBlaket: a plain direct send stays single-jar
+        assert mock_send.call_args.kwargs["multi_jar"] is False
+
+    @patch("jmwalletd.send.do_direct_send")
+    def test_direct_send_forwards_multi_jar(
+        self,
+        mock_send: AsyncMock,
+        authed_client: tuple[TestClient, str],
+    ) -> None:
+        """JoinBlaket: ``multi_jar`` (inputs from several jars) reaches do_direct_send."""
+        client, token = authed_client
+        mock_send.return_value = Mock(
+            txid="txid123",
+            tx_hex="rawhex",
+            hex="rawhex",
+            inputs=[],
+            outputs=[],
+            locktime=0,
+            version=2,
+        )
+        outpoints = [f"{'aa' * 32}:0", f"{'bb' * 32}:1"]
+
+        resp = client.post(
+            "/api/v1/wallet/test_wallet.jmdat/taker/direct-send",
+            json={
+                "mixdepth": 0,
+                "amount_sats": 0,
+                "destination": "bcrt1qdest",
+                "input_utxos": outpoints,
+                "multi_jar": True,
+            },
+            headers=_auth_headers(token),
+        )
+
+        assert resp.status_code == 200
+        assert mock_send.call_args.kwargs["multi_jar"] is True
+        assert mock_send.call_args.kwargs["input_utxos"] == outpoints
 
     @patch("jmwalletd.send.do_direct_send")
     def test_direct_send_rejects_unusable_input_utxo(

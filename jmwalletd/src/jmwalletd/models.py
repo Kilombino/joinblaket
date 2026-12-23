@@ -399,6 +399,15 @@ class DirectSendRequest(BaseModel):
     Set it to ``False`` to retain anti-fee-sniping locktime without opting in
     to replacement.
 
+    JoinBlaket: ``multi_jar`` (default ``False``) lets ``input_utxos`` come
+    from SEVERAL mixdepths, to consolidate coins of several jars in one
+    transaction (which links them publicly). It requires ``input_utxos``;
+    every input must be unfrozen, confirmed and never a fidelity bond, and
+    ``mixdepth`` is the jar that receives the change (it must hold at least
+    one of the inputs; Jam sends the lowest jar of the inputs). Advertised as
+    ``xbt_multi_jar_direct_send`` in ``/jam/api/v0/features``; an engine
+    without it ignores the field and refuses inputs outside ``mixdepth``.
+
     ``txfee`` sets the miner fee for this send only, with the reference
     ``[POLICY] tx_fees`` semantics: ``1``-``1000`` is a block confirmation
     target, anything above is a rate in sat/kvB (``5000`` is 5 sat/vB). It
@@ -414,6 +423,7 @@ class DirectSendRequest(BaseModel):
     txfee: int | None = Field(default=None, ge=0, le=MAX_MONEY_SATS)
     input_utxos: list[str] | None = None
     rbf: bool = True
+    multi_jar: bool = False
 
 
 class DirectSendResponse(BaseModel):

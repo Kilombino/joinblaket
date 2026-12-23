@@ -41,6 +41,7 @@ async def do_direct_send(
     input_utxos: list[str] | None = None,
     rbf: bool = True,
     authorization_check: Callable[[], None] | None = None,
+    multi_jar: bool = False,
 ) -> DirectSendResult:
     """Build, sign, broadcast, and record a direct (non-coinjoin) transaction.
 
@@ -53,6 +54,8 @@ async def do_direct_send(
     :func:`jmwallet.wallet.spend.prepare_direct_send` for the validation
     rules. ``rbf`` defaults to BIP125 replacement signaling and can be disabled
     per transaction without disabling anti-fee-sniping locktime.
+    JoinBlaket: ``multi_jar`` lets ``input_utxos`` come from several
+    mixdepths; ``mixdepth`` is then the jar that receives the change.
 
     Follows the same two-phase history-write pattern as the CLI send command:
 
@@ -109,6 +112,7 @@ async def do_direct_send(
         input_utxos=input_utxos,
         rbf=rbf,
         authorization_check=authorization_check,
+        multi_jar=multi_jar,
         **extra_kwargs,
     )
 
