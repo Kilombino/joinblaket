@@ -228,6 +228,27 @@ jar 0 (Apricot) deposits in one CoinJoin**, off by default
   `GET`/`POST /api/v1/xbt/maker-md0` (logged in); with no file, the
   configured `maker.allow_mixdepth_zero_merge` applies.
 
+### Sending to the source jar, grouped amounts (0.45.0-xbt3)
+
+Jam-only release (v2.0.0-beta.4-xbt16); the engine is the same as 0.45.0-xbt2.
+
+* **An address of the jar you send from no longer blocks the send.** Upstream
+  Jam refuses it ("This address is from the source jar…"). Now it is an amber
+  warning under the recipient that explains the privacy cost (the coins spent
+  and the new coin stay in the same jar and can be linked later), and the
+  confirmation dialog says so too. Useful to consolidate coins inside one jar.
+  The engine never refused such a send: checked on the BLAKE2b regtest lab
+  from the Jam page, a direct send and a CoinJoin from jar 0 to a fresh jar 0
+  address both went through (CoinJoin inputs `0x21`), with the new coin in
+  jar 0.
+* **The amount field shows thousands separators while typing** (`1,000,000`),
+  in the browser's locale like every amount Jam shows. The value sent is the
+  same plain number of sats. Pasting `1,000,000` or `1 000 000` works; anything
+  that is not a whole number of sats (`0.5`, also where `.` groups thousands)
+  stays as typed and is refused as an invalid amount.
+* The Community **Discord** link in Settings is now the invite
+  `https://discord.gg/3pCWECn8k` (Telegram unchanged).
+
 ### Combining jar 0 deposits in a send (0.45.0-xbt2)
 
 The same one-deposit rule limits a collaborative send (taker CoinJoin) from
