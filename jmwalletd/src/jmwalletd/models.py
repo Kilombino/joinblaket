@@ -520,6 +520,10 @@ class MaxCoinjoinResponse(BaseModel):
     ``limited_by``: ``balance``, ``md0_no_merge`` (mixdepth 0 does not merge
     coins that do not come from a CoinJoin), ``podle_utxo_too_small`` or
     ``no_eligible_utxos``.
+
+    ``input_count`` is set when the request named ``input_utxos``: the
+    estimate is then for a CoinJoin spending exactly those inputs (as
+    ``taker/coinjoin`` does with the same list), with no mixdepth-0 rule.
     """
 
     mixdepth: int
@@ -538,6 +542,7 @@ class MaxCoinjoinResponse(BaseModel):
     estimated_tx_fee: int
     max_maker_fee_abs: int
     max_maker_fee_rel: float
+    input_count: int | None = None
 
 
 class TumblerPlanRequest(BaseModel):

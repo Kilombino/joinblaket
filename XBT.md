@@ -228,6 +228,29 @@ jar 0 (Apricot) deposits in one CoinJoin**, off by default
   `GET`/`POST /api/v1/xbt/maker-md0` (logged in); with no file, the
   configured `maker.allow_mixdepth_zero_merge` applies.
 
+### Combining jar 0 deposits in a send (0.45.0-xbt2)
+
+The same one-deposit rule limits a collaborative send (taker CoinJoin) from
+jar 0: `taker/max-coinjoin` reports `limited_by: md0_no_merge` and a larger
+CoinJoin fails with that code. Jam now offers **Combine these coins anyway**
+under that limit, unticked, with a privacy warning. Ticked, the CoinJoin
+spends **exactly all the selected coins** of jar 0 together (the unfrozen
+ones, bonds never), even for a small amount, so it also consolidates them;
+the change goes back to jar 0 as in any CoinJoin.
+
+* It uses upstream's explicit inputs: `POST taker/coinjoin` with
+  `input_utxos` (no mixdepth-0 rule there, no input added or dropped).
+* `GET .../taker/max-coinjoin` takes the same `input_utxos` (repeated
+  `txid:vout`) and then answers for exactly those inputs (their sum, the
+  PoDLE rule on the largest, fees for all of them) with `input_count` set.
+  The inputs are checked with the taker's explicit-input rules: this jar,
+  unfrozen, `taker_utxo_age` confirmations, not in another round, and never a
+  fidelity bond, locked or expired (spending an expired bond keeps its own
+  flow). Anything else is a 400 with the reason.
+* Nothing changes for makers or directories. Without `input_utxos` both
+  endpoints answer as before. An older engine ignores the new query
+  parameter (no `input_count`), and Jam then keeps the usual jar 0 limit.
+
 ### A switch for Earn auto-resume (0.44.1-xbt4)
 
 The Earn page has a switch, **Resume Earn automatically after a restart**, on by

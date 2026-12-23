@@ -60,6 +60,44 @@ router = APIRouter()
 # Sanity bound for the mixdepth query parameter (wallets use 5; the wallet's
 # own mixdepth_count is checked in the handler).
 MAX_MIXDEPTH_QUERY = 100
+# Sanity bound for repeated ``input_utxos`` on taker/max-coinjoin.
+MAX_INPUT_UTXOS_QUERY = 500
+
+
+async def _validated_explicit_inputs(
+    ws: Any, mixdepth: int, input_utxos: list[str], *, min_confirmations: int
+) -> list[Any]:
+    """Resolve ``input_utxos`` with the taker's explicit-input rules.
+
+    Mirrors ``Taker._resolve_explicit_input_utxos`` (the check a
+    ``taker/coinjoin`` with the same list runs): fidelity bonds are always
+    refused, locked or expired. Problems become a 400 with the reason.
+    """
+    from jmwallet.wallet.spend import resolve_input_utxos
+
+    try:
+        selected, _cutoff = await resolve_input_utxos(
+            wallet=ws,
+            backend=ws.backend,
+            mixdepth=mixdepth,
+            input_utxos=input_utxos,
+            allow_fidelity_bonds=False,
+        )
+    except ValueError as exc:
+        raise InvalidRequestFormat(str(exc)) from exc
+    reserved = ws.get_locked_input_outpoints()
+    for utxo in selected:
+        if (utxo.txid, utxo.vout) in reserved:
+            raise InvalidRequestFormat(
+                f"Input UTXO {utxo.txid}:{utxo.vout} is locked by another in-flight CoinJoin"
+            )
+        if utxo.confirmations < min_confirmations:
+            raise InvalidRequestFormat(
+                f"Input UTXO {utxo.txid}:{utxo.vout} has {utxo.confirmations} "
+                f"confirmation(s); CoinJoin requires at least {min_confirmations} "
+                "(taker_utxo_age)"
+            )
+    return selected
 
 
 def build_coinjoin_taker_config(
@@ -462,6 +500,7 @@ async def max_coinjoin(
     mixdepth: int = Query(..., ge=0, le=MAX_MIXDEPTH_QUERY),
     counterparties: int = Query(1, ge=1, le=20),
     txfee: int | None = Query(None, ge=0),
+    input_utxos: list[str] | None = Query(None, max_length=MAX_INPUT_UTXOS_QUERY),
     _auth: dict[str, Any] = Depends(require_auth),
     _wallet: None = Depends(require_wallet_match),
     state: DaemonState = Depends(get_daemon_state),
@@ -474,6 +513,13 @@ async def max_coinjoin(
     with the current fee policy, so the answer matches what a
     ``taker/coinjoin`` started now would accept. ``txfee`` has the same
     meaning as on ``taker/coinjoin``.
+
+    ``input_utxos`` (repeated ``txid:vout``) asks instead for a CoinJoin that
+    spends exactly those inputs, as ``taker/coinjoin`` does with the same
+    list: they are validated with the taker's explicit-input rules (this
+    mixdepth, unfrozen, never a fidelity bond, ``taker_utxo_age``
+    confirmations, not in another round) and the response has
+    ``input_count``. Jam uses it to combine jar 0 deposits on request.
     """
     ws, _generation = require_wallet_session(state, token, walletname)
     if mixdepth >= ws.mixdepth_count:
@@ -485,7 +531,7 @@ async def max_coinjoin(
 
         from taker.coinjoin_session import CoinJoinSession
         from taker.config import TakerConfig
-        from taker.eligibility import estimate_max_coinjoin
+        from taker.eligibility import estimate_max_coinjoin, estimate_max_coinjoin_for_inputs
     except ImportError:
         raise BackendNotReady("Taker module not available.") from None
 
@@ -525,6 +571,21 @@ async def max_coinjoin(
     fee_rate = min(base_rate * (1 + config.tx_fee_factor), config.max_fee_rate_sat_vb)
 
     await ws.get_utxos(mixdepth)
+    if input_utxos is not None:
+        inputs = await _validated_explicit_inputs(
+            ws, mixdepth, input_utxos, min_confirmations=config.taker_utxo_age
+        )
+        estimate = estimate_max_coinjoin_for_inputs(
+            inputs,
+            mixdepth,
+            min_confirmations=config.taker_utxo_age,
+            amtpercent=config.taker_utxo_amtpercent,
+            counterparties=counterparties,
+            fee_rate_sat_vb=fee_rate,
+            max_abs_fee=int(config.max_cj_fee.abs_fee),
+            max_rel_fee=float(config.max_cj_fee.rel_fee),
+        )
+        return MaxCoinjoinResponse.model_validate(estimate.as_dict())
     estimate = estimate_max_coinjoin(
         ws,
         mixdepth,

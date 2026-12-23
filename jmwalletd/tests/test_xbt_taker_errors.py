@@ -232,3 +232,104 @@ def test_max_coinjoin_requires_auth(client_token: tuple[TestClient, str]) -> Non
     client, _token = client_token
     resp = client.get(f"/api/v1/wallet/{WALLET}/taker/max-coinjoin", params={"mixdepth": 0})
     assert resp.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# input_utxos on max-coinjoin: Jam's "Combine these coins anyway" (jar 0)
+# ---------------------------------------------------------------------------
+
+
+def _outpoint(utxo: UTXOInfo) -> str:
+    return f"{utxo.txid}:{utxo.vout}"
+
+
+def _bond(tag: str, value: int, locktime: int) -> UTXOInfo:
+    utxo = _utxo(tag, value)
+    utxo.locktime = locktime
+    return utxo
+
+
+def test_max_coinjoin_for_explicit_md0_inputs(client_token: tuple[TestClient, str]) -> None:
+    client, token = client_token
+    deposits = [_utxo("a", 300_000), _utxo("b", 300_000), _utxo("c", 300_000)]
+    get_daemon_state().wallet_service = _real_wallet({0: deposits})
+    resp = client.get(
+        f"/api/v1/wallet/{WALLET}/taker/max-coinjoin",
+        params={
+            "mixdepth": 0,
+            "counterparties": 1,
+            "input_utxos": [_outpoint(u) for u in deposits],
+        },
+        headers=_headers(token),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["input_count"] == 3
+    assert body["max_selectable"] == 900_000
+    assert body["limited_by"] == "balance"
+    assert body["merge_restricted"] is False
+    assert 0 < body["max_sendable"] < 900_000
+
+
+def test_max_coinjoin_without_inputs_has_no_input_count(
+    client_token: tuple[TestClient, str],
+) -> None:
+    client, token = client_token
+    get_daemon_state().wallet_service = _real_wallet(
+        {0: [_utxo("a", 300_000), _utxo("b", 300_000)]}
+    )
+    resp = client.get(
+        f"/api/v1/wallet/{WALLET}/taker/max-coinjoin",
+        params={"mixdepth": 0, "counterparties": 1},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["input_count"] is None
+    assert body["limited_by"] == "md0_no_merge"
+    assert body["max_selectable"] == 300_000
+
+
+@pytest.mark.parametrize("offset", [10_000_000, -10_000_000], ids=["locked", "expired"])
+def test_max_coinjoin_refuses_a_bond_input(
+    client_token: tuple[TestClient, str], offset: int
+) -> None:
+    client, token = client_token
+    deposit = _utxo("a", 300_000)
+    bond = _bond("b", 5_000_000, int(time.time()) + offset)
+    get_daemon_state().wallet_service = _real_wallet({0: [deposit, bond]})
+    resp = client.get(
+        f"/api/v1/wallet/{WALLET}/taker/max-coinjoin",
+        params={"mixdepth": 0, "input_utxos": [_outpoint(deposit), _outpoint(bond)]},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 400
+    assert "fidelity bond" in resp.text
+
+
+@pytest.mark.parametrize("problem", ["young", "frozen", "other_jar", "in_flight"])
+def test_max_coinjoin_refuses_an_ineligible_input(
+    client_token: tuple[TestClient, str], problem: str
+) -> None:
+    client, token = client_token
+    good = _utxo("a", 300_000)
+    bad = _utxo("b", 300_000, mixdepth=1 if problem == "other_jar" else 0)
+    if problem == "young":
+        bad.confirmations = 1
+    if problem == "frozen":
+        bad.frozen = True
+    ws = _real_wallet(
+        {
+            0: [good] + ([] if problem == "other_jar" else [bad]),
+            1: [bad] if problem == "other_jar" else [],
+        }
+    )
+    if problem == "in_flight":
+        ws.get_locked_input_outpoints = Mock(return_value={(bad.txid, bad.vout)})  # type: ignore[method-assign]
+    get_daemon_state().wallet_service = ws
+    resp = client.get(
+        f"/api/v1/wallet/{WALLET}/taker/max-coinjoin",
+        params={"mixdepth": 0, "input_utxos": [_outpoint(good), _outpoint(bad)]},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 400, resp.text

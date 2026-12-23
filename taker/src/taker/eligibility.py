@@ -233,8 +233,11 @@ class MaxCoinjoinEstimate:
     estimated_tx_fee: int
     max_maker_fee_abs: int
     max_maker_fee_rel: float
+    #: Set when the estimate is for an explicit input set (``input_utxos``):
+    #: the number of those inputs, all of which the CoinJoin spends.
+    input_count: int | None = None
 
-    def as_dict(self) -> dict[str, int | float | str | bool]:
+    def as_dict(self) -> dict[str, int | float | str | bool | None]:
         return dict(self.__dict__)
 
 
@@ -321,4 +324,67 @@ def estimate_max_coinjoin(
         estimated_tx_fee=tx_fee,
         max_maker_fee_abs=max_abs_fee,
         max_maker_fee_rel=max_rel_fee,
+    )
+
+
+def estimate_max_coinjoin_for_inputs(
+    inputs: list[UTXOInfo],
+    mixdepth: int,
+    *,
+    min_confirmations: int,
+    amtpercent: int,
+    counterparties: int,
+    fee_rate_sat_vb: float,
+    max_abs_fee: int,
+    max_rel_fee: float,
+) -> MaxCoinjoinEstimate:
+    """Largest amount one CoinJoin can send when it spends exactly ``inputs``.
+
+    JoinBlaket: the explicit-input path (``input_utxos``) never adds or drops
+    an input and has no mixdepth-0 merge rule, so the limit is their sum, the
+    PoDLE size rule on the largest of them, and room for the mining fee (for
+    all those inputs plus a margin per maker) and the makers' fees. The caller
+    has already validated ``inputs`` (mixdepth, unfrozen, no fidelity bond,
+    confirmations, not in flight).
+    """
+    from jmcore.fee_policy import estimate_p2wpkh_vsize
+
+    total = sum(u.value for u in inputs)
+    largest = max((u.value for u in inputs), default=0)
+    max_selectable = total
+    limited_by = "balance" if inputs else FAILURE_NO_ELIGIBLE_UTXOS
+    if amtpercent > 0 and largest > 0:
+        podle_cap = largest * 100 // amtpercent
+        if podle_cap < max_selectable:
+            max_selectable = podle_cap
+            limited_by = FAILURE_PODLE_UTXO_TOO_SMALL
+
+    n = max(1, counterparties)
+    vsize = estimate_p2wpkh_vsize(len(inputs) + 3 * n, 2 + 2 * n)
+    tx_fee = math.ceil(vsize * fee_rate_sat_vb)
+    max_sendable = coinjoin_fee_margin(
+        max_selectable,
+        counterparties=n,
+        tx_fee=tx_fee,
+        max_abs_fee=max_abs_fee,
+        max_rel_fee=max_rel_fee,
+    )
+    return MaxCoinjoinEstimate(
+        mixdepth=mixdepth,
+        counterparties=n,
+        min_confirmations=min_confirmations,
+        max_selectable=max_selectable,
+        max_sendable=max_sendable,
+        limited_by=limited_by,
+        merge_restricted=False,
+        eligible_count=len(inputs),
+        eligible_value=total,
+        largest_utxo=largest,
+        mergeable_pool=0,
+        immature_value=0,
+        fee_rate_sat_vb=round(fee_rate_sat_vb, 3),
+        estimated_tx_fee=tx_fee,
+        max_maker_fee_abs=max_abs_fee,
+        max_maker_fee_rel=max_rel_fee,
+        input_count=len(inputs),
     )
