@@ -848,6 +848,31 @@ class Taker(TakerMonitoringMixin):
         self.last_source_mixdepth = resolved_mixdepth
         return explicitly_selected, manually_selected, resolved_mixdepth
 
+    async def _fail_preselection(
+        self,
+        exc: ValueError,
+        mixdepth: int,
+        estimated_required: int,
+        locked_inputs: set[tuple[str, int]],
+    ) -> None:
+        """Record why the automatic CoinJoin input pre-selection failed (JoinBlaket).
+
+        Stores the coded failure on the session (``/taker/status`` shows it)
+        and marks the taker failed. When the amount fits the coins but not with
+        the fees on top, the params also carry ``amount`` and ``fees``.
+        """
+        failure = await self._selection_failure(exc, mixdepth, estimated_required, locked_inputs)
+        if failure.code != FAILURE_OTHER:
+            # The amount fits the coins but not with the fees on top.
+            failure.params["amount"] = self._session.cj_amount
+            failure.params["fees"] = estimated_required - self._session.cj_amount
+        logger.error("Unable to pre-select CoinJoin inputs")
+        logger.bind(sensitive=True).error("CoinJoin input selection detail: {}", failure.message)
+        self._session.last_failure_reason = failure.message
+        self._session.last_failure_code = failure.code
+        self._session.last_failure_params = dict(failure.params)
+        self.state = TakerState.FAILED
+
     def _select_coinjoin_utxos_with_podle(
         self,
         mixdepth: int,
@@ -1794,21 +1819,9 @@ class Taker(TakerMonitoringMixin):
                             f"(total: {sum(u.value for u in preselected):,} sats)"
                         )
                     except ValueError as e:
-                        failure = await self._selection_failure(
+                        await self._fail_preselection(
                             e, mixdepth, estimated_required, locked_inputs
                         )
-                        if failure.code != FAILURE_OTHER:
-                            # The amount fits the coins but not with the fees on top.
-                            failure.params["amount"] = self._session.cj_amount
-                            failure.params["fees"] = estimated_required - self._session.cj_amount
-                        logger.error("Unable to pre-select CoinJoin inputs")
-                        logger.bind(sensitive=True).error(
-                            "CoinJoin input selection detail: {}", failure.message
-                        )
-                        self._session.last_failure_reason = failure.message
-                        self._session.last_failure_code = failure.code
-                        self._session.last_failure_params = dict(failure.params)
-                        self.state = TakerState.FAILED
                         return None
 
             # Last local checkpoint before any input data reaches makers:
