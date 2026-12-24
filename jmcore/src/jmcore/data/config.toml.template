@@ -501,6 +501,14 @@
 # reduces privacy).
 # allow_mixdepth_zero_merge = false
 
+# JoinBlaket: offer and fill CoinJoins with the coins of ALL mixdepths together
+# instead of one mixdepth per CoinJoin (implies allow_mixdepth_zero_merge).
+# Bigger offers, but your own coins of different mixdepths get linked publicly;
+# takers are unaffected. Jam's Earn page sets it per wallet (xbt-maker-all-jars.json).
+# merge_all_mixdepths = false
+# Most inputs one such CoinJoin may use (takers drop makers above 15 by default).
+# all_mixdepths_max_inputs = 10       # Range: 1-15
+
 # Timeouts and intervals
 # session_timeout_sec = 300      # Range: 60-86400 seconds
 # pre_sign_timeout_sec = 180     # Wait after !ioauth for !tx (range: 60-3600 seconds)
