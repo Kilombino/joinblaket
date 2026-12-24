@@ -181,6 +181,48 @@ delay of up to ten minutes (privacy). A taker that asks for more than a maker ca
 still fill in that window gets one maker fewer; `minimum_makers = 1` lets the
 CoinJoin go on with the rest.
 
+### All jars together for the maker, CoinJoin with coins of several jars (0.45.0-xbt5, unreleased)
+
+Engine change plus Jam (`xbt_maker_all_jars`, `xbt_multi_jar_coinjoin` in
+`/jam/api/v0/features`; Jam shows the new options only then).
+
+* **Maker: use all jars together** (opt-in, `maker.merge_all_mixdepths`,
+  off by default; Earn's switch "Use all jars together (bigger offers, less
+  privacy for you)"). Upstream fills every CoinJoin from one jar, so the
+  offer is capped by the largest jar. With the switch the eligible coins of
+  all jars form one pool:
+  * eligible = the automatic CoinJoin rules: never frozen, never a fidelity
+    bond (locked or expired), `min_confirmations`, not reserved by an
+    in-flight round. The jar 0 deposit rule does not apply (the mode implies
+    `allow_mixdepth_zero_merge`: keeping jar 0 deposits apart means nothing
+    once all jars are spent together);
+  * offer = what the `maker.all_mixdepths_max_inputs` (default 10, at most 15
+    = the taker's default `max_maker_utxos`) largest eligible coins add up to;
+  * a fill one jar can fund uses the usual one-jar selection (identical to
+    the mode off); otherwise the fewest jars (largest balances first), then
+    the fewest coins of those jars, the last coin being the smallest that
+    still covers the amount;
+  * change goes to the jar that contributed most (lowest index on a tie), the
+    CoinJoin output to the next jar, as upstream does with its single jar.
+  It links the maker's own coins of different jars publicly (the jars stop
+  separating anything); the takers' privacy is unaffected. The wire protocol
+  does not change: takers and directories see a larger offer and sometimes
+  more inputs (any taker, old or new, works). Kept by jmwalletd in
+  `<data_dir>/xbt-maker-all-jars.json` (mode 600) through `GET`/`POST
+  /api/v1/xbt/maker-all-jars`, read when Earn starts (a change while Earn runs
+  applies at the next start); the `GET` gives the offer with one jar and with
+  all jars. Re-announcement after a balance change keeps 0.45's privacy delay
+  (`offer_reannounce_delay_max`, up to 600 s).
+* **Taker: CoinJoin with coins of several jars** (opt-in per send).
+  `POST /taker/coinjoin` and `GET /taker/max-coinjoin` take `multi_jar` like
+  the direct send of 0.45.0-xbt4: `input_utxos` may come from several jars,
+  each unfrozen, with `taker_utxo_age` confirmations, not in flight and never
+  a bond; one must be large enough for the PoDLE commitment (explicit inputs
+  are never expanded). `mixdepth` is the change jar (Jam sends the lowest jar
+  of the inputs) and an `INTERNAL` destination is the next jar. The taker's
+  inputs of those jars get linked; the equal-amount output keeps the
+  CoinJoin's privacy. Makers see nothing new.
+
 ### A fourth directory (0.44.1-xbt7)
 
 * The image now lists four BLAKE2b directories: ours, the two run by trusted
