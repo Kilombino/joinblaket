@@ -181,10 +181,11 @@ delay of up to ten minutes (privacy). A taker that asks for more than a maker ca
 still fill in that window gets one maker fewer; `minimum_makers = 1` lets the
 CoinJoin go on with the rest.
 
-### All jars together for the maker, CoinJoin with coins of several jars (0.45.0-xbt5, unreleased)
+### All jars together for the maker, CoinJoin with coins of several jars (0.45.0-xbt5)
 
-Engine change plus Jam (`xbt_maker_all_jars`, `xbt_multi_jar_coinjoin` in
-`/jam/api/v0/features`; Jam shows the new options only then).
+Jam v2.0.0-beta.4-xbt18 plus an engine change (`xbt_maker_all_jars`,
+`xbt_multi_jar_coinjoin` in `/jam/api/v0/features`; Jam shows the new options
+only then).
 
 * **Maker: use all jars together** (opt-in, `maker.merge_all_mixdepths`,
   off by default; Earn's switch "Use all jars together (bigger offers, less
