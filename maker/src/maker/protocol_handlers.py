@@ -39,6 +39,7 @@ from jmwallet.backends.base import BlockchainBackend
 from jmwallet.wallet.service import WalletService
 from loguru import logger
 
+from maker.all_jars import all_jars_enabled, all_jars_max_inputs, md0_restricted
 from maker.coinjoin import CoinJoinSession, CoinJoinState
 from maker.config import MakerConfig
 from maker.fidelity import FidelityBondInfo, create_fidelity_bond_proof
@@ -722,7 +723,9 @@ class ProtocolHandlersMixin:
                 input_lock_ttl_sec=self.config.pending_tx_timeout_min * 60,
                 merge_algorithm=self.config.merge_algorithm.value,
                 mixdepth_selection_policy=self.config.mixdepth_selection_policy,
-                restrict_md0=not self.config.allow_mixdepth_zero_merge,
+                restrict_md0=md0_restricted(self.config),
+                merge_all_mixdepths=all_jars_enabled(self.config),
+                all_mixdepths_max_inputs=all_jars_max_inputs(self.config),
                 minimum_fee_rate_sat_vb=(
                     minimum_fee_rate if isinstance(minimum_fee_rate, (int, float)) else None
                 ),

@@ -437,6 +437,8 @@ def build_maker_config(
         mixdepth_selection_policy=parsed_mixdepth_selection,
         offer_configs=offer_configs,
         allow_mixdepth_zero_merge=settings.maker.allow_mixdepth_zero_merge,
+        merge_all_mixdepths=settings.maker.merge_all_mixdepths,
+        all_mixdepths_max_inputs=settings.maker.all_mixdepths_max_inputs,
         directory_reconnect_interval=settings.maker.directory_reconnect_interval,
         directory_reconnect_max_retries=settings.maker.directory_reconnect_max_retries,
         directory_startup_timeout=settings.maker.directory_startup_timeout,

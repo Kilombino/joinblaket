@@ -333,3 +333,66 @@ def test_max_coinjoin_refuses_an_ineligible_input(
         headers=_headers(token),
     )
     assert resp.status_code == 400, resp.text
+
+
+# multi_jar on max-coinjoin: Jam's "Combine coins from several jars" for a CoinJoin
+def test_max_coinjoin_multi_jar(client_token: tuple[TestClient, str]) -> None:
+    client, token = client_token
+    coins = [_utxo("a", 300_000, 0), _utxo("b", 200_000, 2), _utxo("c", 400_000, 4)]
+    bond = _bond("d", 5_000_000, int(time.time()) + 10_000_000)
+    get_daemon_state().wallet_service = _real_wallet(
+        {0: [coins[0], bond], 2: [coins[1]], 4: [coins[2]]}
+    )
+    url = f"/api/v1/wallet/{WALLET}/taker/max-coinjoin"
+    params: dict[str, Any] = {"mixdepth": 0, "input_utxos": [_outpoint(u) for u in coins]}
+    # Without the flag the other jars are refused, as before.
+    assert client.get(url, params=params, headers=_headers(token)).status_code == 400
+    resp = client.get(url, params={**params, "multi_jar": "true"}, headers=_headers(token))
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["input_count"] == 3
+    assert body["max_selectable"] == 900_000
+    assert 0 < body["max_sendable"] < 900_000
+    # The change jar must hold one of the inputs.
+    resp = client.get(
+        url, params={**params, "mixdepth": 1, "multi_jar": "true"}, headers=_headers(token)
+    )
+    assert resp.status_code == 400 and "change mixdepth" in resp.text
+    # Never a bond, locked or expired.
+    resp = client.get(
+        url,
+        params={
+            **params,
+            "input_utxos": [*params["input_utxos"], _outpoint(bond)],
+            "multi_jar": "true",
+        },
+        headers=_headers(token),
+    )
+    assert resp.status_code == 400 and "fidelity bond" in resp.text
+
+
+@pytest.mark.parametrize("problem", ["young", "frozen", "in_flight"])
+def test_max_coinjoin_multi_jar_refuses_an_ineligible_input(
+    client_token: tuple[TestClient, str], problem: str
+) -> None:
+    client, token = client_token
+    good = _utxo("a", 300_000, 0)
+    bad = _utxo("b", 300_000, 3)
+    if problem == "young":
+        bad.confirmations = 1
+    if problem == "frozen":
+        bad.frozen = True
+    ws = _real_wallet({0: [good], 3: [bad]})
+    if problem == "in_flight":
+        ws.get_locked_input_outpoints = Mock(return_value={(bad.txid, bad.vout)})  # type: ignore[method-assign]
+    get_daemon_state().wallet_service = ws
+    resp = client.get(
+        f"/api/v1/wallet/{WALLET}/taker/max-coinjoin",
+        params={
+            "mixdepth": 0,
+            "input_utxos": [_outpoint(good), _outpoint(bad)],
+            "multi_jar": "true",
+        },
+        headers=_headers(token),
+    )
+    assert resp.status_code == 400, resp.text

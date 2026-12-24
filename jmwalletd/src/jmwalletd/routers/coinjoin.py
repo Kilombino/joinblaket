@@ -31,6 +31,7 @@ from jmwalletd.errors import (
     TransactionFailed,
     WalletNotFound,
 )
+from jmwalletd.maker_all_jars import load_all_jars
 from jmwalletd.maker_md0 import load_md0_merge
 from jmwalletd.maker_resume import (
     MAKER_RETRY_RESET_AFTER,
@@ -65,24 +66,38 @@ MAX_INPUT_UTXOS_QUERY = 500
 
 
 async def _validated_explicit_inputs(
-    ws: Any, mixdepth: int, input_utxos: list[str], *, min_confirmations: int
+    ws: Any,
+    mixdepth: int,
+    input_utxos: list[str],
+    *,
+    min_confirmations: int,
+    multi_jar: bool = False,
 ) -> list[Any]:
     """Resolve ``input_utxos`` with the taker's explicit-input rules.
 
     Mirrors ``Taker._resolve_explicit_input_utxos`` (the check a
     ``taker/coinjoin`` with the same list runs): fidelity bonds are always
     refused, locked or expired. Problems become a 400 with the reason.
+    JoinBlaket: ``multi_jar`` admits inputs of several jars (``mixdepth`` =
+    change jar, it must hold one of them).
     """
-    from jmwallet.wallet.spend import resolve_input_utxos
+    from jmwallet.wallet.spend import resolve_input_utxos, resolve_multi_jar_input_utxos
 
     try:
-        selected, _cutoff = await resolve_input_utxos(
-            wallet=ws,
-            backend=ws.backend,
-            mixdepth=mixdepth,
-            input_utxos=input_utxos,
-            allow_fidelity_bonds=False,
-        )
+        if multi_jar:
+            for md in range(ws.mixdepth_count):
+                await ws.get_utxos(md)
+            selected = await resolve_multi_jar_input_utxos(
+                wallet=ws, change_mixdepth=mixdepth, input_utxos=input_utxos
+            )
+        else:
+            selected, _cutoff = await resolve_input_utxos(
+                wallet=ws,
+                backend=ws.backend,
+                mixdepth=mixdepth,
+                input_utxos=input_utxos,
+                allow_fidelity_bonds=False,
+            )
     except ValueError as exc:
         raise InvalidRequestFormat(str(exc)) from exc
     reserved = ws.get_locked_input_outpoints()
@@ -315,6 +330,7 @@ async def do_coinjoin(
                     mixdepth=body.mixdepth,
                     counterparty_count=body.counterparties,
                     input_utxos=body.input_utxos,
+                    multi_jar=body.multi_jar,
                 )
             except asyncio.CancelledError:
                 # /taker/stop cancels this task rather than raising into it, so
@@ -502,6 +518,7 @@ async def max_coinjoin(
     counterparties: int = Query(1, ge=1, le=20),
     txfee: int | None = Query(None, ge=0),
     input_utxos: list[str] | None = Query(None, max_length=MAX_INPUT_UTXOS_QUERY),
+    multi_jar: bool = Query(False),
     _auth: dict[str, Any] = Depends(require_auth),
     _wallet: None = Depends(require_wallet_match),
     state: DaemonState = Depends(get_daemon_state),
@@ -521,6 +538,8 @@ async def max_coinjoin(
     mixdepth, unfrozen, never a fidelity bond, ``taker_utxo_age``
     confirmations, not in another round) and the response has
     ``input_count``. Jam uses it to combine jar 0 deposits on request.
+    JoinBlaket: with ``multi_jar=true`` the inputs may come from several jars
+    (``mixdepth`` = the jar that gets the change), as on ``taker/coinjoin``.
     """
     ws, _generation = require_wallet_session(state, token, walletname)
     if mixdepth >= ws.mixdepth_count:
@@ -574,7 +593,11 @@ async def max_coinjoin(
     await ws.get_utxos(mixdepth)
     if input_utxos is not None:
         inputs = await _validated_explicit_inputs(
-            ws, mixdepth, input_utxos, min_confirmations=config.taker_utxo_age
+            ws,
+            mixdepth,
+            input_utxos,
+            min_confirmations=config.taker_utxo_age,
+            multi_jar=multi_jar,
         )
         estimate = estimate_max_coinjoin_for_inputs(
             inputs,
@@ -654,6 +677,8 @@ def launch_maker(
                 passphrase=passphrase,
                 # Jam's "combine jar 0 deposits" switch, read at every (re)start.
                 allow_mixdepth_zero_merge=load_md0_merge(state.data_dir),
+                # Jam's "use all jars together" switch, read at every (re)start.
+                merge_all_mixdepths=load_all_jars(state.data_dir),
             )
 
             def _publish_maker_nick(_old_nick: str, new_nick: str) -> None:

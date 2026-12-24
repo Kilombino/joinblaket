@@ -20,6 +20,8 @@ from jmcore.randomness import secure_random
 from jmwallet.wallet.service import WalletService
 from loguru import logger
 
+from maker.all_jars import all_jars_enabled, all_jars_max_inputs, md0_restricted, offer_capacity
+from maker.all_jars import wallet_pool as all_jars_wallet_pool
 from maker.config import MakerConfig, OfferConfig
 from maker.fidelity import get_best_fidelity_bond
 from maker.offer_math import max_fillable_cj_amount
@@ -94,7 +96,7 @@ class OfferManager:
         restricted mixdepth 0 coins, and inputs locked by in-flight rounds.
         """
         locked_outpoints = self.wallet.get_locked_input_outpoints()
-        restrict_md0 = not self.config.allow_mixdepth_zero_merge
+        restrict_md0 = md0_restricted(self.config)
         md0_mergeable_outpoints = (
             await self.wallet.get_maker_rotation_lineage_outpoints() if restrict_md0 else None
         )
@@ -109,9 +111,47 @@ class OfferManager:
             )
         return balances
 
+    async def get_all_jars_offer_balance(self) -> int:
+        """JoinBlaket all-jars mode: what the eligible coins of all jars can fund."""
+        pool = await all_jars_wallet_pool(
+            self.wallet,
+            min_confirmations=self.config.min_confirmations,
+            exclude=self.wallet.get_locked_input_outpoints(),
+        )
+        return offer_capacity(pool, all_jars_max_inputs(self.config))
+
     async def get_max_offer_balance(self) -> int:
-        """Largest single-mixdepth balance available for offers (0 when none)."""
+        """Largest single-mixdepth balance available for offers (0 when none).
+
+        JoinBlaket: with ``merge_all_mixdepths`` it is the all-jars capacity.
+        """
+        if all_jars_enabled(self.config):
+            return await self.get_all_jars_offer_balance()
         return max((await self.get_mixdepth_offer_balances()).values(), default=0)
+
+    async def _select_offer_mixdepth_balance(self) -> int | None:
+        """Balance of the mixdepth the offers are built from (``None`` when none)."""
+        balances = await self.get_mixdepth_offer_balances()
+        # Record what these offers are built from, even when the result is
+        # empty, so a later balance change is detected and re-evaluated.
+        self.offer_balance = max(balances.values(), default=0)
+
+        available_mixdepths = {md: bal for md, bal in balances.items() if bal > 0}
+
+        if not available_mixdepths:
+            logger.warning("No mixdepth with positive balance")
+            return None
+
+        logger.bind(sensitive=True).debug(
+            f"Mixdepth balances (excluding fidelity bonds): {balances}"
+        )
+
+        max_mixdepth = max(available_mixdepths, key=lambda md: available_mixdepths[md])
+        max_balance = available_mixdepths[max_mixdepth]
+        logger.bind(sensitive=True).info(
+            f"Selected mixdepth {max_mixdepth} with balance {max_balance} sats"
+        )
+        return max_balance
 
     async def create_offers(self) -> list[Offer]:
         """
@@ -131,26 +171,21 @@ class OfferManager:
             List of offers. Each offer gets a unique oid (0, 1, 2, ...).
         """
         try:
-            balances = await self.get_mixdepth_offer_balances()
-            # Record what these offers are built from, even when the result is
-            # empty, so a later balance change is detected and re-evaluated.
-            self.offer_balance = max(balances.values(), default=0)
-
-            available_mixdepths = {md: bal for md, bal in balances.items() if bal > 0}
-
-            if not available_mixdepths:
-                logger.warning("No mixdepth with positive balance")
-                return []
-
-            logger.bind(sensitive=True).debug(
-                f"Mixdepth balances (excluding fidelity bonds): {balances}"
-            )
-
-            max_mixdepth = max(available_mixdepths, key=lambda md: available_mixdepths[md])
-            max_balance = available_mixdepths[max_mixdepth]
-            logger.bind(sensitive=True).info(
-                f"Selected mixdepth {max_mixdepth} with balance {max_balance} sats"
-            )
+            if all_jars_enabled(self.config):
+                # JoinBlaket: one pool for all jars (see maker.all_jars).
+                max_balance = await self.get_all_jars_offer_balance()
+                self.offer_balance = max_balance
+                if max_balance <= 0:
+                    logger.warning("No positive balance in any jar")
+                    return []
+                logger.bind(sensitive=True).info(
+                    f"All jars together: offer capacity {max_balance} sats"
+                )
+            else:
+                one_jar = await self._select_offer_mixdepth_balance()
+                if one_jar is None:
+                    return []
+                max_balance = one_jar
 
             # Get effective offer configurations
             offer_configs = self.config.get_effective_offer_configs()

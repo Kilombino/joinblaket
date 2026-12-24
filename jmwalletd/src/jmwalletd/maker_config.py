@@ -57,6 +57,7 @@ def build_daemon_maker_config(
     tx_fee_contribution: int | None = None,
     passphrase: str = "",
     allow_mixdepth_zero_merge: bool | None = None,
+    merge_all_mixdepths: bool | None = None,
 ) -> MakerConfig:
     """Build a daemon ``MakerConfig`` from settings and optional REST offer overrides.
 
@@ -175,6 +176,13 @@ def build_daemon_maker_config(
             if allow_mixdepth_zero_merge is None
             else allow_mixdepth_zero_merge
         ),
+        # JoinBlaket: Jam's "use all jars together" switch (``None`` = configured).
+        merge_all_mixdepths=(
+            maker_settings.merge_all_mixdepths
+            if merge_all_mixdepths is None
+            else merge_all_mixdepths
+        ),
+        all_mixdepths_max_inputs=maker_settings.all_mixdepths_max_inputs,
         directory_reconnect_interval=maker_settings.directory_reconnect_interval,
         directory_reconnect_max_retries=maker_settings.directory_reconnect_max_retries,
         directory_startup_timeout=maker_settings.directory_startup_timeout,

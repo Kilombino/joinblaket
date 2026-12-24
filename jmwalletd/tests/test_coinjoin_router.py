@@ -455,6 +455,7 @@ class TestDoCoinjoin:
         [None, [f"{'aa' * 32}:0"]],
         ids=["omitted", "supplied"],
     )
+    @pytest.mark.parametrize("multi_jar", [None, True], ids=["one_jar", "multi_jar"])
     def test_start_coinjoin(
         self,
         mock_get_settings: Mock,
@@ -463,6 +464,7 @@ class TestDoCoinjoin:
         mock_backend: AsyncMock,
         authed_client: tuple[TestClient, str],
         input_utxos: list[str] | None,
+        multi_jar: bool | None,
     ) -> None:
         client, token = authed_client
         state = get_daemon_state()
@@ -504,6 +506,8 @@ class TestDoCoinjoin:
         }
         if input_utxos is not None:
             request_body["input_utxos"] = input_utxos
+        if multi_jar is not None:
+            request_body["multi_jar"] = multi_jar
 
         resp = client.post(
             "/api/v1/wallet/test_wallet.jmdat/taker/coinjoin",
@@ -530,6 +534,8 @@ class TestDoCoinjoin:
         assert mock_backend.await_args is not None
         assert mock_backend.await_args.kwargs["network"] == "regtest"
         assert mock_taker.do_coinjoin.await_args.kwargs["input_utxos"] == input_utxos
+        # JoinBlaket: "multi_jar" reaches the taker (False when omitted).
+        assert mock_taker.do_coinjoin.await_args.kwargs["multi_jar"] is bool(multi_jar)
         assert state.last_broadcast_policy == "random-peer"
         assert state.last_broadcast_method == "self-fallback"
         assert state.last_broadcast_fallback_reason == "peer_delivery_failed"

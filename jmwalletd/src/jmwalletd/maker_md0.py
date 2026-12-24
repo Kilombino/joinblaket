@@ -27,28 +27,38 @@ MD0_HINT_MIN_SATS = 100_000
 MD0_HINT_MIN_FRACTION = 0.01
 
 
-def load_md0_merge(data_dir: Path) -> bool | None:
-    """The saved switch, or ``None`` when Jam never set it (or the file is bad)."""
+def load_switch(path: Path, what: str) -> bool | None:
+    """A saved Earn switch, or ``None`` when Jam never set it (or the file is bad)."""
     try:
-        data = json.loads((Path(data_dir) / MAKER_MD0_FILE).read_text())
+        data = json.loads(Path(path).read_text())
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
-        logger.warning(f"Ignoring an unreadable jar 0 merge setting: {e}")
+        logger.warning(f"Ignoring an unreadable {what} setting: {e}")
         return None
     enabled = data.get("enabled") if isinstance(data, dict) else None
     return enabled if isinstance(enabled, bool) else None
 
 
-def save_md0_merge(data_dir: Path, enabled: bool) -> None:
-    """Save the switch (atomic write, mode 600)."""
-    path = Path(data_dir) / MAKER_MD0_FILE
+def save_switch(path: Path, enabled: bool) -> None:
+    """Save an Earn switch (atomic write, mode 600)."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump({"version": 1, "enabled": enabled}, f, indent=2, sort_keys=True)
     os.replace(tmp, path)
+
+
+def load_md0_merge(data_dir: Path) -> bool | None:
+    """The saved switch, or ``None`` when Jam never set it (or the file is bad)."""
+    return load_switch(Path(data_dir) / MAKER_MD0_FILE, "jar 0 merge")
+
+
+def save_md0_merge(data_dir: Path, enabled: bool) -> None:
+    """Save the switch (atomic write, mode 600)."""
+    save_switch(Path(data_dir) / MAKER_MD0_FILE, enabled)
 
 
 def effective_md0_merge(data_dir: Path, settings: Any) -> bool:

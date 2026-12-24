@@ -15,18 +15,26 @@ def _jam_headers(token: str) -> dict[str, str]:
     return {"x-jm-authorization": f"Bearer {token}"}
 
 
+FEATURES = {
+    "logs": True,
+    "xbt_multi_jar_direct_send": True,
+    "xbt_multi_jar_coinjoin": True,
+    "xbt_maker_all_jars": True,
+}
+
+
 class TestFeatures:
     def test_logs_feature_on(self, app: TestClient) -> None:
         response = app.get("/jam/api/v0/features")
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("application/json")
-        assert response.json() == {"features": {"logs": True, "xbt_multi_jar_direct_send": True}}
+        assert response.json() == {"features": FEATURES}
 
     def test_served_before_spa_fallback(self, app_with_jam_assets: TestClient) -> None:
         response = app_with_jam_assets.get("/jam/api/v0/features")
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("application/json")
-        assert response.json() == {"features": {"logs": True, "xbt_multi_jar_direct_send": True}}
+        assert response.json() == {"features": FEATURES}
 
 
 class TestLog:

@@ -47,6 +47,8 @@ from jmwallet.wallet.signing import (
 )
 from loguru import logger
 
+from maker.all_jars import select_across_mixdepths
+from maker.all_jars import wallet_pool as all_jars_wallet_pool
 from maker.mixdepth_selection import MixdepthSelectionPolicy, mixdepth_attempt_order
 from maker.offer_math import required_maker_input
 from maker.tx_verification import find_output_index, verify_unsigned_transaction
@@ -56,6 +58,8 @@ MINER_FEE_PREVOUT_LOOKUP_BATCH_SIZE = 10
 # Leave time for the rest of the auth exchange rather than exhausting backend
 # retry windows on every candidate in a stale discovery cache.
 OWN_INPUT_VERIFICATION_TIMEOUT_SEC = 30.0
+# JoinBlaket all-jars mode: selections retried after reservation races.
+ALL_JARS_SELECTION_ATTEMPTS = 5
 # Bitcoin interprets nLockTime values at or above this threshold as timestamps.
 LOCKTIME_THRESHOLD = 500_000_000
 # Allow modest tip differences between otherwise synced makers and takers.
@@ -174,6 +178,8 @@ class CoinJoinSession:
         restrict_md0: bool = True,
         minimum_fee_rate_sat_vb: float | None = None,
         mixdepth_selection_policy: MixdepthSelectionPolicy = MixdepthSelectionPolicy.BALANCED,
+        merge_all_mixdepths: bool = False,
+        all_mixdepths_max_inputs: int = 10,
     ):
         self.taker_nick = taker_nick
         self.offer = offer
@@ -187,6 +193,9 @@ class CoinJoinSession:
         self.restrict_md0 = restrict_md0  # Mixdepth 0 UTXO merge restriction
         self.minimum_fee_rate_sat_vb = minimum_fee_rate_sat_vb
         self.mixdepth_selection_policy = mixdepth_selection_policy
+        # JoinBlaket: fill from several jars when no single jar can (maker.all_jars).
+        self.merge_all_mixdepths = merge_all_mixdepths
+        self.all_mixdepths_max_inputs = all_mixdepths_max_inputs
 
         self.state = CoinJoinState.IDLE
         self.amount = 0
@@ -1011,6 +1020,9 @@ class CoinJoinSession:
 
             eligible_mixdepths = {md: bal for md, bal in balances.items() if bal >= required_amount}
 
+            if not eligible_mixdepths and self.merge_all_mixdepths:
+                return await self._select_across_mixdepths(required_amount, exclude, active_check)
+
             if not eligible_mixdepths:
                 logger.error("No mixdepth with sufficient balance")
                 logger.bind(sensitive=True).error(
@@ -1141,6 +1153,96 @@ class CoinJoinSession:
             if reserved_outpoints:
                 self.wallet.release_coinjoin_inputs(reserved_outpoints, owner=self.input_lock_owner)
             return {}, "", "", -1
+
+    async def _select_across_mixdepths(
+        self,
+        required_amount: int,
+        exclude: set[tuple[str, int]],
+        active_check: Callable[[], bool] | None,
+    ) -> tuple[dict[tuple[str, int], UTXOInfo], str, str, int]:
+        """JoinBlaket all-jars mode: fund the CoinJoin from several jars.
+
+        Only reached when no single jar can fund it. Coin choice, change jar
+        and CoinJoin output jar follow :mod:`maker.all_jars`. Reservation and
+        neutrino verification work as in the one-jar path; a lost reservation
+        race or a rejected input is excluded and the selection is retried.
+        """
+        failed: tuple[dict[tuple[str, int], UTXOInfo], str, str, int] = ({}, "", "", -1)
+        exclude = set(exclude)
+        verification_deadline = min(
+            self.deadline, time.monotonic() + OWN_INPUT_VERIFICATION_TIMEOUT_SEC
+        )
+        for _attempt in range(ALL_JARS_SELECTION_ATTEMPTS):
+            pool = await all_jars_wallet_pool(
+                self.wallet, min_confirmations=self.min_confirmations, exclude=exclude
+            )
+            selection = select_across_mixdepths(
+                pool, required_amount, self.wallet.mixdepth_count, self.all_mixdepths_max_inputs
+            )
+            if selection is None:
+                logger.error("Not enough balance in all jars together")
+                logger.bind(sensitive=True).error(
+                    f"All jars together cannot fund {required_amount} sats with at most "
+                    f"{self.all_mixdepths_max_inputs} inputs"
+                )
+                return failed
+            candidate = {(u.txid, u.vout): u for u in selection.utxos}
+            if active_check is not None and not active_check():
+                return failed
+            remaining_session = self.deadline - time.monotonic()
+            if remaining_session <= 0:
+                return failed
+            if not self.wallet.reserve_coinjoin_inputs(
+                set(candidate),
+                ttl=min(float(self.pre_sign_timeout_sec), remaining_session),
+                owner=self.input_lock_owner,
+            ):
+                logger.warning("Inputs were locked by a concurrent session; selecting again")
+                exclude |= self.wallet.get_locked_input_outpoints()
+                continue
+            rejected = await self._verify_reserved_inputs(
+                selection.utxos, set(candidate), verification_deadline
+            )
+            if rejected:
+                exclude |= rejected
+                continue
+            if active_check is not None and not active_check():
+                self.wallet.release_coinjoin_inputs(set(candidate), owner=self.input_lock_owner)
+                return failed
+            cj_address = self.wallet.get_new_internal_address(selection.cj_output_mixdepth)
+            change_address = self.wallet.get_new_internal_address(selection.change_mixdepth)
+            logger.info("Selected maker inputs from several jars for CoinJoin")
+            logger.bind(sensitive=True).info(
+                f"Selected {len(selection.utxos)} UTXOs from mixdepths "
+                f"{list(selection.mixdepths)}, total value: "
+                f"{sum(u.value for u in selection.utxos)} sats; change to mixdepth "
+                f"{selection.change_mixdepth}, CoinJoin output to mixdepth "
+                f"{selection.cj_output_mixdepth}"
+            )
+            return candidate, cj_address, change_address, selection.change_mixdepth
+        logger.error("No selection across jars remained after input reservations")
+        return failed
+
+    async def _verify_reserved_inputs(
+        self,
+        utxos: list[UTXOInfo],
+        reserved: set[tuple[str, int]],
+        verification_deadline: float,
+    ) -> set[tuple[str, int]]:
+        """Neutrino check of freshly reserved inputs; releases them when any is rejected."""
+        if self.backend.requires_neutrino_metadata() is not True:
+            return set()
+        try:
+            async with asyncio.timeout(max(0.0, verification_deadline - time.monotonic())):
+                rejected = await self.wallet.verify_coinjoin_inputs(utxos, self.min_confirmations)
+            if time.monotonic() >= verification_deadline:
+                raise TimeoutError("Own input verification deadline exceeded")
+        except BaseException:
+            self.wallet.release_coinjoin_inputs(reserved, owner=self.input_lock_owner)
+            raise
+        if rejected:
+            self.wallet.release_coinjoin_inputs(reserved, owner=self.input_lock_owner)
+        return rejected
 
     async def _lookup_spent_outputs(
         self, tx_hex: str

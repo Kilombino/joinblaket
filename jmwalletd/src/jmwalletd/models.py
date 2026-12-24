@@ -456,6 +456,18 @@ class DoCoinjoinRequest(BaseModel):
     block target, anything above is a rate in sat/kvB. It takes precedence
     over a ``configset`` ``tx_fees`` value; omit it or send ``0`` to use the
     configured fee policy.
+
+    JoinBlaket: ``multi_jar`` (default ``False``) lets ``input_utxos`` come
+    from SEVERAL mixdepths, as on ``DirectSendRequest``: the taker's inputs of
+    several jars are linked in the CoinJoin (the equal-amount output still
+    gets the CoinJoin's privacy). Every input must be unfrozen, confirmed
+    (``taker_utxo_age``), not in flight and never a fidelity bond; one of them
+    must be large enough for the PoDLE commitment. ``mixdepth`` is the jar
+    that gets the change (it must hold one of the inputs; Jam sends the
+    lowest jar of the inputs) and, with ``destination: "INTERNAL"``, the
+    CoinJoin output goes to the next jar. Advertised as
+    ``xbt_multi_jar_coinjoin`` in ``/jam/api/v0/features``; an engine without
+    it ignores the field and refuses inputs outside ``mixdepth``.
     """
 
     mixdepth: int = Field(..., ge=0)
@@ -464,6 +476,7 @@ class DoCoinjoinRequest(BaseModel):
     destination: str
     txfee: int | None = Field(default=None, ge=0, le=MAX_MONEY_SATS)
     input_utxos: list[str] | None = None
+    multi_jar: bool = False
 
 
 class DoCoinjoinResponse(BaseModel):

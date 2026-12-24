@@ -48,7 +48,7 @@ from jmwallet.wallet.service import WalletService
 from jmwallet.wallet.signing import (
     deserialize_transaction,
 )
-from jmwallet.wallet.spend import resolve_input_utxos
+from jmwallet.wallet.spend import resolve_input_utxos, resolve_multi_jar_input_utxos
 from loguru import logger
 
 from taker.coinjoin_session import CoinJoinSession
@@ -600,15 +600,28 @@ class Taker(TakerMonitoringMixin):
         input_utxos: list[str],
         mixdepth: int,
         amount: int,
+        multi_jar: bool = False,
     ) -> list[UTXOInfo]:
-        """Resolve and validate a strict set of taker CoinJoin inputs."""
-        selected, _locktime_cutoff = await resolve_input_utxos(
-            wallet=self.wallet,
-            backend=self.backend,
-            mixdepth=mixdepth,
-            input_utxos=input_utxos,
-            allow_fidelity_bonds=False,
-        )
+        """Resolve and validate a strict set of taker CoinJoin inputs.
+
+        JoinBlaket: with ``multi_jar`` the inputs may come from several
+        mixdepths (never a fidelity bond, frozen or unconfirmed coin) and
+        ``mixdepth`` is the jar that gets the change; it must hold one of them.
+        """
+        if multi_jar:
+            selected = await resolve_multi_jar_input_utxos(
+                wallet=self.wallet,
+                change_mixdepth=mixdepth,
+                input_utxos=input_utxos,
+            )
+        else:
+            selected, _locktime_cutoff = await resolve_input_utxos(
+                wallet=self.wallet,
+                backend=self.backend,
+                mixdepth=mixdepth,
+                input_utxos=input_utxos,
+                allow_fidelity_bonds=False,
+            )
 
         reserved = self.wallet.get_locked_input_outpoints()
         for utxo in selected:
@@ -653,6 +666,7 @@ class Taker(TakerMonitoringMixin):
         amount: int,
         mixdepth: int | None,
         input_utxos: list[str] | None = None,
+        multi_jar: bool = False,
     ) -> str | None:
         """Validate that ``mixdepth`` can fund a CoinJoin of ``amount``.
 
@@ -675,7 +689,7 @@ class Taker(TakerMonitoringMixin):
             ``None`` when a CoinJoin can proceed, otherwise a human-readable
             reason describing why it cannot.
         """
-        failure = await self._utxo_eligibility_failure(amount, mixdepth, input_utxos)
+        failure = await self._utxo_eligibility_failure(amount, mixdepth, input_utxos, multi_jar)
         return failure.message if failure is not None else None
 
     async def _utxo_eligibility_failure(
@@ -683,6 +697,7 @@ class Taker(TakerMonitoringMixin):
         amount: int,
         mixdepth: int | None,
         input_utxos: list[str] | None = None,
+        multi_jar: bool = False,
     ) -> TakerFailure | None:
         """:meth:`check_utxo_eligibility` with a stable failure code."""
         min_conf = self.config.taker_utxo_age
@@ -696,6 +711,7 @@ class Taker(TakerMonitoringMixin):
                     input_utxos,
                     resolved_mixdepth,
                     amount,
+                    multi_jar,
                 )
             except ValueError as exc:
                 return TakerFailure(str(exc))
@@ -796,6 +812,7 @@ class Taker(TakerMonitoringMixin):
         amount: int,
         mixdepth: int | None,
         input_utxos: list[str] | None,
+        multi_jar: bool = False,
     ) -> tuple[list[UTXOInfo] | None, list[UTXOInfo] | None, int] | None:
         """Resolve explicit or interactive input requests and run preflight."""
         explicitly_selected: list[UTXOInfo] | None = None
@@ -814,6 +831,7 @@ class Taker(TakerMonitoringMixin):
                     input_utxos,
                     resolved_mixdepth,
                     amount,
+                    multi_jar,
                 )
             except ValueError as exc:
                 reason = str(exc)
@@ -822,10 +840,13 @@ class Taker(TakerMonitoringMixin):
                 self.state = TakerState.FAILED
                 return None
             self._session.strict_input_selection = True
-            logger.info(
-                f"Using {len(explicitly_selected)} explicit input UTXO(s) "
-                f"from mixdepth {resolved_mixdepth}"
+            source = (
+                f"mixdepths {sorted({u.mixdepth for u in explicitly_selected})}, change to "
+                f"mixdepth {resolved_mixdepth}"
+                if multi_jar
+                else f"mixdepth {resolved_mixdepth}"
             )
+            logger.info(f"Using {len(explicitly_selected)} explicit input UTXO(s) from {source}")
         elif self.config.select_utxos:
             logger.info("Launching interactive UTXO selection...")
             manually_selected = await self._maybe_select_utxos_interactively(
@@ -1350,8 +1371,13 @@ class Taker(TakerMonitoringMixin):
         input_utxos: list[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
         chosen_makers: set[str] | None = None,
+        multi_jar: bool = False,
     ) -> str | None:
-        """Run one CoinJoin with fresh, non-reusable per-round state."""
+        """Run one CoinJoin with fresh, non-reusable per-round state.
+
+        JoinBlaket: ``multi_jar`` lets ``input_utxos`` come from several jars
+        (see :meth:`_resolve_explicit_input_utxos`).
+        """
         if self._round_lock.locked():
             logger.error("A CoinJoin round is already active on this Taker instance")
             return None
@@ -1370,6 +1396,7 @@ class Taker(TakerMonitoringMixin):
                 penalized_maker_keys=penalized_maker_keys,
                 input_utxos=input_utxos,
                 chosen_makers=chosen_makers,
+                multi_jar=multi_jar and input_utxos is not None,
             )
 
     async def _do_coinjoin(
@@ -1382,6 +1409,7 @@ class Taker(TakerMonitoringMixin):
         input_utxos: list[str] | None = None,
         penalized_maker_keys: set[str] | None = None,
         chosen_makers: set[str] | None = None,
+        multi_jar: bool = False,
     ) -> str | None:
         """
         Execute a single CoinJoin transaction.
@@ -1461,6 +1489,7 @@ class Taker(TakerMonitoringMixin):
                 amount,
                 mixdepth,
                 input_utxos,
+                multi_jar,
             )
             if requested_inputs is None:
                 return None

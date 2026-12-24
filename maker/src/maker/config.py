@@ -436,6 +436,27 @@ class MakerConfig(WalletConfig):
         ),
     )
 
+    # JoinBlaket: one pool for all jars (opt-in, reduces the maker's own privacy)
+    merge_all_mixdepths: bool = Field(
+        default=False,
+        description=(
+            "JoinBlaket: offer and fill CoinJoins with the eligible coins of ALL "
+            "mixdepths together instead of one mixdepth per CoinJoin. Implies "
+            "allow_mixdepth_zero_merge. Links the maker's own coins across "
+            "mixdepths; takers are unaffected (default False)."
+        ),
+    )
+    all_mixdepths_max_inputs: int = Field(
+        default=10,
+        ge=1,
+        le=15,
+        description=(
+            "JoinBlaket: with merge_all_mixdepths, the most inputs one CoinJoin may "
+            "use (takers drop makers above max_maker_utxos, 15 by default); the "
+            "offer is capped to what this many coins can fund"
+        ),
+    )
+
     # Maker UTXO selection and consolidation policy
     merge_algorithm: MergeAlgorithm = Field(
         default=MergeAlgorithm.DEFAULT,

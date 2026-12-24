@@ -28,8 +28,20 @@ async def get_features() -> JSONResponse:
 
     JoinBlaket: ``xbt_multi_jar_direct_send`` = the direct-send request takes
     ``multi_jar`` (inputs from several jars); Jam offers that option only then.
+    ``xbt_multi_jar_coinjoin`` = the same for ``/taker/coinjoin`` and
+    ``/taker/max-coinjoin``. ``xbt_maker_all_jars`` = ``/api/v1/xbt/maker-all-jars``
+    exists (Earn's "use all jars together" switch).
     """
-    return JSONResponse(content={"features": {"logs": True, "xbt_multi_jar_direct_send": True}})
+    return JSONResponse(
+        content={
+            "features": {
+                "logs": True,
+                "xbt_multi_jar_direct_send": True,
+                "xbt_multi_jar_coinjoin": True,
+                "xbt_maker_all_jars": True,
+            }
+        }
+    )
 
 
 @router.get("/log/{file_name}", operation_id="jamlog", response_class=PlainTextResponse)

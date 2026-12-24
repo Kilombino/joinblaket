@@ -852,6 +852,20 @@ class MakerSettings(BaseModel):
             "(experienced makers only, reduces privacy)"
         ),
     )
+    merge_all_mixdepths: bool = Field(
+        default=False,
+        description=(
+            "JoinBlaket: offer and fill CoinJoins with the coins of all mixdepths "
+            "together (implies allow_mixdepth_zero_merge; links your own coins "
+            "across mixdepths, takers are unaffected)"
+        ),
+    )
+    all_mixdepths_max_inputs: int = Field(
+        default=10,
+        ge=1,
+        le=15,
+        description="JoinBlaket: most inputs per CoinJoin with merge_all_mixdepths",
+    )
     merge_algorithm: str = Field(
         default="default",
         description="UTXO selection: default, gradual, greedy, greediest, random",
