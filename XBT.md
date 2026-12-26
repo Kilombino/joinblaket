@@ -181,6 +181,44 @@ delay of up to ten minutes (privacy). A taker that asks for more than a maker ca
 still fill in that window gets one maker fewer; `minimum_makers = 1` lets the
 CoinJoin go on with the rest.
 
+### Coin control across jars, change to Apricot at the address shown (0.45.0-xbt6)
+
+Jam v2.0.0-beta.4-xbt19 plus an engine change (`xbt_multi_jar_change_address`
+in `/jam/api/v0/features`; Jam asks for the address only then).
+
+* **Coin control across jars** (Jam only). With "Combine coins from several
+  jars", "Select UTXOs" lists the coins of every chosen jar, grouped by jar;
+  the send spends exactly the coins picked there (`input_utxos`, as the
+  multi-jar send of 0.45.0-xbt4 already took), nothing is frozen or
+  unfrozen. Frozen coins, fidelity bonds and coins without enough
+  confirmations cannot be picked (the engine refuses them anyway). Default:
+  every eligible coin of the chosen jars. Sweep sends exactly the picked
+  coins minus the fee, without change.
+* **Change to Apricot (jar 0)** whenever the inputs come from two or more
+  jars, whatever the source jar, at an address the user sees before
+  confirming:
+  * `GET /api/v1/wallet/{name}/xbt/multi-jar-change-address` returns the next
+    change address of jar 0, durably reserved; while it stays unused, asking
+    again in the same wallet session returns the same address (opening the
+    Send page many times does not leave a gap of skipped addresses);
+  * `POST taker/direct-send` and `POST taker/coinjoin` take `change_address`
+    (with `multi_jar` and inputs of at least two jars): the transaction pays
+    the change to exactly that address, or the request is refused (an address
+    of another jar or branch, not of this wallet, already used on chain or
+    already shared in a CoinJoin). A CoinJoin checks it before contacting any
+    maker and uses it on every build of the round; `mixdepth` (the lowest jar
+    of the inputs) still picks the next jar for an `INTERNAL` destination;
+  * `POST /api/v1/wallet/{name}/xbt/multi-jar-send-preview` builds and signs
+    the direct send without broadcasting it and reports fee, change amount
+    (at the base fee rate: the real send may randomize the rate up to
+    `tx_fee_factor` above, so the change can be slightly smaller) and the
+    change address; Jam shows it in the confirmation.
+  Coins of one jar keep the change in that jar. Without `change_address` a
+  multi-jar send behaves as in 0.45.0-xbt5 (change to `mixdepth`), so an
+  older Jam keeps working; an older engine ignores the field. Inputs keep the
+  multi-jar rules (never bonds, frozen, unconfirmed or in-flight coins) and
+  unified sighash 0x21.
+
 ### All jars together for the maker, CoinJoin with coins of several jars (0.45.0-xbt5)
 
 Jam v2.0.0-beta.4-xbt18 plus an engine change (`xbt_maker_all_jars`,
