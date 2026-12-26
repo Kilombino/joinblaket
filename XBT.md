@@ -184,7 +184,8 @@ CoinJoin go on with the rest.
 ### Coin control across jars, change to Apricot at the address shown (0.45.0-xbt6)
 
 Jam v2.0.0-beta.4-xbt19 plus an engine change (`xbt_multi_jar_change_address`
-in `/jam/api/v0/features`; Jam asks for the address only then).
+in `/jam/api/v0/features`; Jam asks for the address only then). Checked on the
+BLAKE2b regtest lab with real sends from Jam.
 
 * **Coin control across jars** (Jam only). With "Combine coins from several
   jars", "Select UTXOs" lists the coins of every chosen jar, grouped by jar;
