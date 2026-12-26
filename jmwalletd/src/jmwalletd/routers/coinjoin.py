@@ -221,6 +221,7 @@ async def direct_send(
             rbf=body.rbf,
             authorization_check=authorization_check,
             multi_jar=body.multi_jar,
+            change_address=body.change_address,
         )
     except (InvalidToken, WalletNotFound, NoWalletFound):
         raise
@@ -244,6 +245,26 @@ async def direct_send(
     return DirectSendResponse(txinfo=txinfo)
 
 
+async def _check_coinjoin_change_address(ws: Any, body: DoCoinjoinRequest) -> None:
+    """JoinBlaket: ``change_address`` of a multi-jar CoinJoin (see the model)."""
+    from jmwallet.wallet.spend import (
+        resolve_multi_jar_input_utxos,
+        validate_multi_jar_change_address,
+    )
+
+    if not body.multi_jar or not body.input_utxos:
+        raise InvalidRequestFormat("change_address needs a multi-jar CoinJoin with input_utxos")
+    try:
+        for md in range(ws.mixdepth_count):
+            await ws.get_utxos(md)
+        inputs = await resolve_multi_jar_input_utxos(
+            wallet=ws, change_mixdepth=body.mixdepth, input_utxos=body.input_utxos
+        )
+        validate_multi_jar_change_address(ws, body.change_address, inputs)
+    except ValueError as exc:
+        raise InvalidRequestFormat(str(exc)) from exc
+
+
 # ---------------------------------------------------------------------------
 # POST /api/v1/wallet/{walletname}/taker/coinjoin
 # ---------------------------------------------------------------------------
@@ -265,6 +286,13 @@ async def do_coinjoin(
         raise ServiceAlreadyStarted("A coinjoin or maker service is already running.")
     if not state.wallet_mnemonic:
         raise NoWalletFound("Wallet mnemonic not available in daemon state.")
+    # JoinBlaket: the jar 0 change address Jam showed is checked up front, so a
+    # bad or already used one is a 400 before any maker is contacted.
+    if body.change_address is not None:
+        await _check_coinjoin_change_address(ws, body)
+        ws, generation = require_wallet_session(state, token, walletname)
+        if state.coinjoin_state != CoinjoinState.NOT_RUNNING:
+            raise ServiceAlreadyStarted("A coinjoin or maker service is already running.")
     mnemonic = state.wallet_mnemonic
     passphrase = state.wallet_bip39_passphrase
 
@@ -331,6 +359,7 @@ async def do_coinjoin(
                     counterparty_count=body.counterparties,
                     input_utxos=body.input_utxos,
                     multi_jar=body.multi_jar,
+                    change_address=body.change_address,
                 )
             except asyncio.CancelledError:
                 # /taker/stop cancels this task rather than raising into it, so

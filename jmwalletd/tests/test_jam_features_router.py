@@ -20,6 +20,7 @@ FEATURES = {
     "xbt_multi_jar_direct_send": True,
     "xbt_multi_jar_coinjoin": True,
     "xbt_maker_all_jars": True,
+    "xbt_multi_jar_change_address": True,
 }
 
 

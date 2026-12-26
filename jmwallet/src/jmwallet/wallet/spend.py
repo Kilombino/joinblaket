@@ -518,6 +518,70 @@ async def resolve_multi_jar_input_utxos(
     return utxos
 
 
+#: JoinBlaket: the jar that receives the change of a send combining coins of
+#: several jars (Apricot, jar 0), whatever the jars of the inputs.
+MULTI_JAR_CHANGE_MIXDEPTH = 0
+
+
+def check_multi_jar_change_address(wallet: WalletService, address: str) -> tuple[str, int]:
+    """JoinBlaket: ``address`` is an unused change address of jar 0 of this wallet.
+
+    Unused = no on-chain activity and not in the CoinJoin history (never shared
+    with a counterparty). Returns ``(canonical lowercase address, index)``;
+    raises :class:`ValueError` naming the problem.
+    """
+    canonical = address.strip().lower()
+    path = wallet.address_cache.get(canonical)
+    if path is None:
+        msg = "change_address is not an address of this wallet"
+        raise ValueError(msg)
+    mixdepth, branch, index = path
+    if mixdepth != MULTI_JAR_CHANGE_MIXDEPTH or branch != 1:
+        msg = (
+            "change_address must be a change address of jar "
+            f"{MULTI_JAR_CHANGE_MIXDEPTH}, got mixdepth {mixdepth} branch {branch}"
+        )
+        raise ValueError(msg)
+    if canonical in wallet.addresses_with_history:
+        msg = "change_address was already used; ask for a new one"
+        raise ValueError(msg)
+    data_dir = getattr(wallet, "data_dir", None)
+    if data_dir is not None:
+        from jmwallet.history import get_used_addresses
+
+        used = get_used_addresses(
+            data_dir, wallet_fingerprint=getattr(wallet, "wallet_fingerprint", None)
+        )
+        if canonical in used:
+            msg = "change_address was already shared in a CoinJoin; ask for a new one"
+            raise ValueError(msg)
+    return canonical, index
+
+
+def validate_multi_jar_change_address(
+    wallet: WalletService,
+    address: str,
+    utxos: Sequence[UTXOInfo],
+) -> str:
+    """JoinBlaket: check a caller-chosen change address for a multi-jar spend.
+
+    A send (direct or CoinJoin) that spends coins of SEVERAL jars sends its
+    change to jar 0 (:data:`MULTI_JAR_CHANGE_MIXDEPTH`), whatever the jars of
+    the inputs. Jam asks the engine for that address first
+    (``GET /wallet/{name}/xbt/multi-jar-change-address``), shows it to the user
+    and passes it back, so the transaction uses exactly the address the user
+    saw. Accepted only when the inputs come from at least two mixdepths and
+    :func:`check_multi_jar_change_address` holds.
+
+    Returns the canonical lowercase address; raises :class:`ValueError`.
+    """
+    if len({u.mixdepth for u in utxos}) < 2:
+        msg = "change_address is only for a send that spends coins of several jars"
+        raise ValueError(msg)
+    canonical, _index = check_multi_jar_change_address(wallet, address)
+    return canonical
+
+
 async def _reconstruct_conflicted_input(
     wallet: WalletService,
     backend: BlockchainBackend,
@@ -830,6 +894,7 @@ async def prepare_direct_send(
     rbf: bool = True,
     authorization_check: Callable[[], None] | None = None,
     multi_jar: bool = False,
+    change_address: str | None = None,
 ) -> SignedDirectTx:
     """Build and sign a direct-send transaction WITHOUT broadcasting.
 
@@ -845,7 +910,10 @@ async def prepare_direct_send(
     JoinBlaket: with ``multi_jar`` the *input_utxos* may come from several
     mixdepths (see :func:`resolve_multi_jar_input_utxos`: never bonds, frozen
     or unconfirmed coins) and *mixdepth* is the jar that receives the change;
-    it must hold at least one of the inputs.
+    it must hold at least one of the inputs. With inputs of several jars,
+    *change_address* (an unused change address of jar 0, see
+    :func:`validate_multi_jar_change_address`) receives the change instead,
+    exactly that address; without change (sweep, dust) it is not used.
 
     Returns a :class:`SignedDirectTx` containing the signed hex and all
     metadata needed to broadcast and record a history entry. Callers that want
@@ -896,6 +964,11 @@ async def prepare_direct_send(
         utxos = await resolve_multi_jar_input_utxos(
             wallet=wallet, change_mixdepth=mixdepth, input_utxos=input_utxos
         )
+        if change_address is not None:
+            change_address = validate_multi_jar_change_address(wallet, change_address, utxos)
+    elif change_address is not None:
+        msg = "change_address needs a multi-jar send (multi_jar)"
+        raise ValueError(msg)
     elif input_utxos is not None:
         # Explicit coin control (issue #587): spend exactly what was listed,
         # including for sweeps, with no fallback to automatic selection.
@@ -962,7 +1035,11 @@ async def prepare_direct_send(
     change_script: bytes | None = None
     change_addr: str = ""
     if change_amount > 0:
-        change_addr = wallet.get_new_internal_address(mixdepth)
+        change_addr = (
+            change_address
+            if change_address is not None
+            else wallet.get_new_internal_address(mixdepth)
+        )
         change_key = wallet.get_key_for_address(change_addr)
         if change_key is None:
             msg = f"Cannot derive key for change address {change_addr}"
@@ -1053,6 +1130,7 @@ async def direct_send(
     input_utxos: list[str] | None = None,
     rbf: bool = True,
     multi_jar: bool = False,
+    change_address: str | None = None,
 ) -> DirectSendResult:
     """Build, sign, and broadcast a direct (non-CoinJoin) transaction.
 
@@ -1110,6 +1188,7 @@ async def direct_send(
         input_utxos=input_utxos,
         rbf=rbf,
         multi_jar=multi_jar,
+        change_address=change_address,
     )
 
     tx_bytes_len = len(bytes.fromhex(prepared.tx_hex))

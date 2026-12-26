@@ -130,6 +130,9 @@ class DaemonState:
         # returned by POST /taker/coinjoin so a caller can tell its own run
         # apart from an earlier or later one in GET /taker/status (issue #676).
         self.taker_run_id: str | None = None
+        # JoinBlaket: the jar 0 change address shown for a multi-jar send, per
+        # wallet session (see routers/xbt_multi_jar_change.py).
+        self.xbt_multi_jar_change: dict[str, str] = {}
 
         # Runtime references to active taker/maker instances (for stop signals).
         self._taker_ref: Any = None

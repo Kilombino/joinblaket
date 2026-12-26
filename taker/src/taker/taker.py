@@ -48,7 +48,11 @@ from jmwallet.wallet.service import WalletService
 from jmwallet.wallet.signing import (
     deserialize_transaction,
 )
-from jmwallet.wallet.spend import resolve_input_utxos, resolve_multi_jar_input_utxos
+from jmwallet.wallet.spend import (
+    resolve_input_utxos,
+    resolve_multi_jar_input_utxos,
+    validate_multi_jar_change_address,
+)
 from loguru import logger
 
 from taker.coinjoin_session import CoinJoinSession
@@ -813,8 +817,14 @@ class Taker(TakerMonitoringMixin):
         mixdepth: int | None,
         input_utxos: list[str] | None,
         multi_jar: bool = False,
+        *,
+        change_address: str | None = None,
     ) -> tuple[list[UTXOInfo] | None, list[UTXOInfo] | None, int] | None:
-        """Resolve explicit or interactive input requests and run preflight."""
+        """Resolve explicit or interactive input requests and run preflight.
+
+        JoinBlaket: ``change_address`` pins the change of a multi-jar CoinJoin
+        to the jar 0 address the user saw (:meth:`_use_multi_jar_change_address`).
+        """
         explicitly_selected: list[UTXOInfo] | None = None
         manually_selected: list[UTXOInfo] | None = None
 
@@ -847,6 +857,10 @@ class Taker(TakerMonitoringMixin):
                 else f"mixdepth {resolved_mixdepth}"
             )
             logger.info(f"Using {len(explicitly_selected)} explicit input UTXO(s) from {source}")
+        if change_address is not None and not self._use_multi_jar_change_address(
+            change_address, multi_jar, explicitly_selected
+        ):
+            return None
         elif self.config.select_utxos:
             logger.info("Launching interactive UTXO selection...")
             manually_selected = await self._maybe_select_utxos_interactively(
@@ -1361,6 +1375,36 @@ class Taker(TakerMonitoringMixin):
         self.state = TakerState.FAILED
         return False
 
+    def _use_multi_jar_change_address(
+        self,
+        change_address: str,
+        multi_jar: bool,
+        explicitly_selected_utxos: list[UTXOInfo] | None,
+    ) -> bool:
+        """JoinBlaket: pin the taker change to the jar 0 address the user saw.
+
+        Only for a multi-jar CoinJoin whose explicit inputs come from at least
+        two jars (see :func:`validate_multi_jar_change_address`). Otherwise the
+        round fails with the reason, before the orderbook is fetched.
+        """
+        reason: str | None = None
+        if not multi_jar or explicitly_selected_utxos is None:
+            reason = "change_address needs a multi-jar CoinJoin with input_utxos"
+        else:
+            try:
+                self._session.forced_change_address = validate_multi_jar_change_address(
+                    self.wallet, change_address, explicitly_selected_utxos
+                )
+            except ValueError as exc:
+                reason = str(exc)
+        if reason is not None:
+            logger.error(reason)
+            self._session.last_failure_reason = reason
+            self.state = TakerState.FAILED
+            return False
+        logger.info("Taker change goes to the jar 0 address chosen beforehand")
+        return True
+
     async def do_coinjoin(
         self,
         amount: int,
@@ -1372,11 +1416,15 @@ class Taker(TakerMonitoringMixin):
         penalized_maker_keys: set[str] | None = None,
         chosen_makers: set[str] | None = None,
         multi_jar: bool = False,
+        change_address: str | None = None,
     ) -> str | None:
         """Run one CoinJoin with fresh, non-reusable per-round state.
 
         JoinBlaket: ``multi_jar`` lets ``input_utxos`` come from several jars
-        (see :meth:`_resolve_explicit_input_utxos`).
+        (see :meth:`_resolve_explicit_input_utxos`). With inputs of at least
+        two jars, ``change_address`` (an unused change address of jar 0, see
+        :func:`jmwallet.wallet.spend.validate_multi_jar_change_address`) gets
+        the taker's change: exactly that address, the one Jam showed.
         """
         if self._round_lock.locked():
             logger.error("A CoinJoin round is already active on this Taker instance")
@@ -1397,6 +1445,7 @@ class Taker(TakerMonitoringMixin):
                 input_utxos=input_utxos,
                 chosen_makers=chosen_makers,
                 multi_jar=multi_jar and input_utxos is not None,
+                change_address=change_address,
             )
 
     async def _do_coinjoin(
@@ -1410,6 +1459,7 @@ class Taker(TakerMonitoringMixin):
         penalized_maker_keys: set[str] | None = None,
         chosen_makers: set[str] | None = None,
         multi_jar: bool = False,
+        change_address: str | None = None,
     ) -> str | None:
         """
         Execute a single CoinJoin transaction.
@@ -1490,6 +1540,7 @@ class Taker(TakerMonitoringMixin):
                 mixdepth,
                 input_utxos,
                 multi_jar,
+                change_address=change_address,
             )
             if requested_inputs is None:
                 return None

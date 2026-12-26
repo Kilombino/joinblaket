@@ -217,6 +217,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     from jmwalletd.routers.xbt_maker_all_jars import router as xbt_maker_all_jars_router
     from jmwalletd.routers.xbt_maker_md0 import router as xbt_maker_md0_router
     from jmwalletd.routers.xbt_maker_resume import router as xbt_maker_resume_router
+    from jmwalletd.routers.xbt_multi_jar_change import router as xbt_multi_jar_change_router
     from jmwalletd.routers.xbt_telegram import router as xbt_telegram_router
     from jmwalletd.websocket import router as ws_router
 
@@ -230,6 +231,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     app.include_router(xbt_maker_resume_router, prefix="/api/v1")
     app.include_router(xbt_maker_md0_router, prefix="/api/v1")
     app.include_router(xbt_maker_all_jars_router, prefix="/api/v1")
+    app.include_router(xbt_multi_jar_change_router, prefix="/api/v1")
     # Jam's own API (features + log), ahead of the SPA catch-all.
     app.include_router(jam_features_router, prefix="/jam/api/v0")
 

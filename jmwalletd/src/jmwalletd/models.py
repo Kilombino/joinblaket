@@ -408,6 +408,12 @@ class DirectSendRequest(BaseModel):
     ``xbt_multi_jar_direct_send`` in ``/jam/api/v0/features``; an engine
     without it ignores the field and refuses inputs outside ``mixdepth``.
 
+    JoinBlaket: ``change_address`` (with ``multi_jar`` and inputs of at least
+    two jars) is where the change goes: an unused change address of jar 0
+    (Apricot) that Jam got from ``GET /wallet/{name}/xbt/multi-jar-change-address``
+    and showed to the user. The transaction uses exactly that address, or the
+    request is refused. Advertised as ``xbt_multi_jar_change_address``.
+
     ``txfee`` sets the miner fee for this send only, with the reference
     ``[POLICY] tx_fees`` semantics: ``1``-``1000`` is a block confirmation
     target, anything above is a rate in sat/kvB (``5000`` is 5 sat/vB). It
@@ -424,6 +430,7 @@ class DirectSendRequest(BaseModel):
     input_utxos: list[str] | None = None
     rbf: bool = True
     multi_jar: bool = False
+    change_address: str | None = Field(default=None, max_length=128)
 
 
 class DirectSendResponse(BaseModel):
@@ -468,6 +475,12 @@ class DoCoinjoinRequest(BaseModel):
     CoinJoin output goes to the next jar. Advertised as
     ``xbt_multi_jar_coinjoin`` in ``/jam/api/v0/features``; an engine without
     it ignores the field and refuses inputs outside ``mixdepth``.
+
+    JoinBlaket: ``change_address`` (with ``multi_jar`` and inputs of at least
+    two jars): the taker's change goes to exactly this unused change address
+    of jar 0 (Apricot), the one Jam showed (``xbt_multi_jar_change_address``).
+    Checked before the CoinJoin starts talking to makers; ``mixdepth`` still
+    picks the next jar for an ``INTERNAL`` destination.
     """
 
     mixdepth: int = Field(..., ge=0)
@@ -477,6 +490,7 @@ class DoCoinjoinRequest(BaseModel):
     txfee: int | None = Field(default=None, ge=0, le=MAX_MONEY_SATS)
     input_utxos: list[str] | None = None
     multi_jar: bool = False
+    change_address: str | None = Field(default=None, max_length=128)
 
 
 class DoCoinjoinResponse(BaseModel):

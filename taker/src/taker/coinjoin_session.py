@@ -175,6 +175,9 @@ class CoinJoinSession:
         # Explicit coin control is strict: maker-fee changes and PoDLE retries
         # may not pull additional inputs from the wallet.
         self.strict_input_selection: bool = False
+        # JoinBlaket: a jar 0 change address chosen (and shown) before the
+        # CoinJoin of a multi-jar send; "" = allocate one as usual.
+        self.forced_change_address: str = ""
 
         # ``(txid, vout)`` inputs we hold a persisted CoinJoin lock on for this
         # round, so a concurrent round (this or another process) won't reuse
@@ -280,6 +283,7 @@ class CoinJoinSession:
         self.selected_utxos = []
         self.rejected_input_outpoints = set()
         self.strict_input_selection = False
+        self.forced_change_address = ""
         self.reserved_inputs = set()
         self.input_lock_owner = secrets.token_hex(32)
         self.signing_boundary_crossed = False
@@ -1766,7 +1770,9 @@ class CoinJoinSession:
             # Only generate change address if we'll actually have a change output
             # This avoids recording unused addresses in history
             if expected_change > BITCOIN_DUST_THRESHOLD:
-                taker_change_address = self.wallet.get_new_internal_address(mixdepth)
+                taker_change_address = (
+                    self.forced_change_address or self.wallet.get_new_internal_address(mixdepth)
+                )
                 self.taker_change_address = taker_change_address
                 logger.bind(sensitive=True).debug(
                     "Generated change address (expected: {} sats)", expected_change

@@ -31,6 +31,10 @@ async def get_features() -> JSONResponse:
     ``xbt_multi_jar_coinjoin`` = the same for ``/taker/coinjoin`` and
     ``/taker/max-coinjoin``. ``xbt_maker_all_jars`` = ``/api/v1/xbt/maker-all-jars``
     exists (Earn's "use all jars together" switch).
+    ``xbt_multi_jar_change_address`` = a send with coins of several jars sends
+    its change to jar 0 at an address Jam shows first:
+    ``GET /api/v1/wallet/{name}/xbt/multi-jar-change-address``, ``change_address``
+    on direct-send and coinjoin, ``POST .../xbt/multi-jar-send-preview``.
     """
     return JSONResponse(
         content={
@@ -39,6 +43,7 @@ async def get_features() -> JSONResponse:
                 "xbt_multi_jar_direct_send": True,
                 "xbt_multi_jar_coinjoin": True,
                 "xbt_maker_all_jars": True,
+                "xbt_multi_jar_change_address": True,
             }
         }
     )

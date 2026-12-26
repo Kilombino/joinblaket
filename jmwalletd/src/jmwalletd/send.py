@@ -42,6 +42,7 @@ async def do_direct_send(
     rbf: bool = True,
     authorization_check: Callable[[], None] | None = None,
     multi_jar: bool = False,
+    change_address: str | None = None,
 ) -> DirectSendResult:
     """Build, sign, broadcast, and record a direct (non-coinjoin) transaction.
 
@@ -55,7 +56,9 @@ async def do_direct_send(
     rules. ``rbf`` defaults to BIP125 replacement signaling and can be disabled
     per transaction without disabling anti-fee-sniping locktime.
     JoinBlaket: ``multi_jar`` lets ``input_utxos`` come from several
-    mixdepths; ``mixdepth`` is then the jar that receives the change.
+    mixdepths; ``mixdepth`` is then the jar that receives the change, unless
+    ``change_address`` (an unused change address of jar 0) is given for
+    inputs of several jars.
 
     Follows the same two-phase history-write pattern as the CLI send command:
 
@@ -113,6 +116,7 @@ async def do_direct_send(
         rbf=rbf,
         authorization_check=authorization_check,
         multi_jar=multi_jar,
+        change_address=change_address,
         **extra_kwargs,
     )
 
